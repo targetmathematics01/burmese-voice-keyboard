@@ -1,0 +1,199 @@
+package com.yadanar.burmesekeyboard;
+
+import android.Manifest;
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.graphics.Typeface;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.provider.Settings;
+import android.text.InputType;
+import android.view.Gravity;
+import android.view.View;
+import android.view.WindowInsets;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+
+public final class SetupActivity extends Activity {
+    static final String REQUEST_MIC = "com.yadanar.burmesekeyboard.REQUEST_MIC";
+    private static final int MICROPHONE_PERMISSION = 10;
+
+    private boolean finishAfterMicGrant;
+    private EditText practice;
+
+    @Override
+    protected void onCreate(Bundle state) {
+        super.onCreate(state);
+
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setBackgroundColor(Ui.PAPER);
+        content.setPadding(dp(10), dp(8), dp(10), dp(4));
+        if (Build.VERSION.SDK_INT >= 30) {
+            getWindow().setDecorFitsSystemWindows(false);
+            content.setOnApplyWindowInsetsListener((view, insets) -> {
+                android.graphics.Insets safe = insets.getInsets(
+                    WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout()
+                    | WindowInsets.Type.ime());
+                view.setPadding(
+                    safe.left + dp(10),
+                    safe.top + dp(8),
+                    safe.right + dp(10),
+                    safe.bottom + dp(4));
+                return WindowInsets.CONSUMED;
+            });
+        }
+        setContentView(content, new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.MATCH_PARENT));
+
+        // Compact single-row header
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        content.addView(header, new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(34)));
+
+        LinearLayout titleCol = new LinearLayout(this);
+        titleCol.setOrientation(LinearLayout.HORIZONTAL);
+        titleCol.setGravity(Gravity.CENTER_VERTICAL);
+        header.addView(titleCol, new LinearLayout.LayoutParams(
+            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView title = Ui.label(this, getString(R.string.app_name), 16, Ui.INK, true);
+        title.setSingleLine(true);
+        titleCol.addView(title, new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        TextView dev = Ui.label(this, " · " + getString(R.string.developer_name), 11, Ui.MUTED, false);
+        dev.setSingleLine(true);
+        titleCol.addView(dev, new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        TextView picker = Ui.label(this, "⌨", 15, Ui.INK, false);
+        picker.setContentDescription(getString(R.string.keyboard_picker));
+        Ui.action(picker, Ui.CONTROL, 7, 0,
+            () -> getSystemService(InputMethodManager.class).showInputMethodPicker());
+        LinearLayout.LayoutParams pickerParams = new LinearLayout.LayoutParams(dp(32), dp(28));
+        pickerParams.rightMargin = dp(6);
+        header.addView(picker, pickerParams);
+
+        TextView licenses = Ui.label(this, getString(R.string.setup_licenses), 11, Ui.MUTED, true);
+        Ui.action(licenses, Ui.CONTROL, 7, 0, this::showLicenses);
+        header.addView(licenses, new LinearLayout.LayoutParams(dp(58), dp(28)));
+
+        // Full-height input box stretched all the way down flush to the top of the keyboard
+        practice = new EditText(this);
+        practice.setId(android.R.id.input);
+        practice.setHint(R.string.setup_hint);
+        practice.setTextSize(16);
+        practice.setTextColor(Ui.INK);
+        practice.setHintTextColor(Ui.MUTED);
+        practice.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        practice.setTypeface(Typeface.DEFAULT);
+        practice.setGravity(Gravity.TOP | Gravity.START);
+        practice.setVerticalScrollBarEnabled(true);
+        practice.setScrollBarStyle(View.SCROLLBARS_INSIDE_INSET);
+        practice.setPadding(dp(12), dp(10), dp(12), dp(10));
+        practice.setBackground(Ui.shape(this, Ui.SURFACE, 10, Ui.EDGE));
+        LinearLayout.LayoutParams practiceParams = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
+        practiceParams.topMargin = dp(6);
+        content.addView(practice, practiceParams);
+
+        handleIntent(getIntent(), true);
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleIntent(intent, false);
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(request, permissions, results);
+        if (request == MICROPHONE_PERMISSION) {
+            if (results.length != 0) {
+                getPreferences(MODE_PRIVATE).edit().putBoolean("mic_asked", true).apply();
+            }
+            if (finishAfterMicGrant && results.length != 0
+                    && results[0] == PackageManager.PERMISSION_GRANTED) {
+                finishAfterMicGrant = false;
+                finish();
+            }
+        }
+    }
+
+    private void handleIntent(Intent intent, boolean initialLaunch) {
+        boolean requestedFromIme = intent != null && intent.getBooleanExtra(REQUEST_MIC, false);
+        if (requestedFromIme) {
+            intent.removeExtra(REQUEST_MIC);
+            finishAfterMicGrant = true;
+            practice.post(() -> requestMicrophone(true));
+        } else {
+            practice.requestFocus();
+            if (initialLaunch
+                    && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
+                    && !getPreferences(MODE_PRIVATE).getBoolean("mic_asked", false)) {
+                practice.post(() -> requestMicrophone(false));
+            }
+        }
+    }
+
+    private void requestMicrophone(boolean openSettingsIfBlocked) {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            if (finishAfterMicGrant) {
+                finishAfterMicGrant = false;
+                finish();
+            }
+            return;
+        }
+        if (openSettingsIfBlocked
+                && getPreferences(MODE_PRIVATE).getBoolean("mic_asked", false)
+                && !shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)) {
+            startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                     Uri.fromParts("package", getPackageName(), null)));
+        } else {
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, MICROPHONE_PERMISSION);
+        }
+    }
+
+    private void showLicenses() {
+        StringBuilder notices = new StringBuilder();
+        notices.append("Burmese Voice Keyboard\n")
+               .append("Developer: targetmathematics\n")
+               .append("License: MIT License\n\n");
+        for (String name : new String[]{
+                "nara/NOTICE", "nara/ATTRIBUTION.md", "nara/THIRD_PARTY.md", "nara/LICENSE",
+                "nara/Meta-omniASR-LICENSE.txt", "nara/fairseq2-MIT.txt",
+                "onnxruntime/LICENSE", "onnxruntime/ThirdPartyNotices.txt"}) {
+            try (InputStream license = getAssets().open("licenses/" + name)) {
+                ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                byte[] block = new byte[4096];
+                for (int read; (read = license.read(block)) != -1; ) {
+                    bytes.write(block, 0, read);
+                }
+                notices.append(new String(bytes.toByteArray(), StandardCharsets.UTF_8)).append("\n\n");
+            } catch (IOException error) {
+                notices.append(name).append("\n\n");
+            }
+        }
+        new AlertDialog.Builder(this).setTitle(R.string.setup_licenses_title)
+            .setMessage(notices).setPositiveButton(android.R.string.ok, null).show();
+    }
+
+    private int dp(int value) {
+        return Ui.dp(this, value);
+    }
+}

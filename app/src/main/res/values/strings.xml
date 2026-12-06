@@ -1,0 +1,27 @@
+<resources>
+    <string name="app_name">မြန်မာစကား ကီးဘုတ်</string>
+    <string name="developer_name">targetmathematics</string>
+    <string name="burmese">မြန်မာ</string>
+    <string name="keyboard_status">မြန်မာ</string>
+    <string name="english_status">EN</string>
+    <string name="voice_listening">နားထောင်နေသည်…</string>
+    <string name="voice_processing">စာပြောင်းနေသည်…</string>
+    <string name="voice_empty">အသံမကြားရပါ</string>
+    <string name="voice_no_text">စာမရသေးပါ · ထပ်ပြောပါ</string>
+    <string name="voice_failed">အသံရိုက်၍ မရပါ</string>
+    <string name="voice_password">စကားဝှက်နေရာတွင် အသံပိတ်ထားသည်</string>
+    <string name="mic_start">မြန်မာလို အသံရိုက်ရန်</string>
+    <string name="mic_stop">အသံသွင်းခြင်း ရပ်ရန်</string>
+    <string name="mic_cancel">အသံရိုက်ခြင်း ပယ်ဖျက်ရန်</string>
+    <string name="cancel">ပယ်ဖျက်</string>
+    <string name="shift">အပိုအက္ခရာများ</string>
+    <string name="delete">ဖျက်ရန်</string>
+    <string name="space">စပေ့စ်</string>
+    <string name="enter">စာကြောင်းအသစ်</string>
+    <string name="language_switch">ကီးဘုတ် ဘာသာစကား ပြောင်းရန်</string>
+    <string name="keyboard_picker">ကီးဘုတ် ရွေးရန်</string>
+    <string name="setup_hint">ဒီနေရာမှာ အသံနဲ့ဖြစ်စေ လက်နဲ့ဖြစ်စေ စမ်းရိုက်ပါ…</string>
+    <string name="setup_offline">အင်တာနက်မလိုဘဲ ဖုန်းထဲမှာတင် မြန်မာလို အသံရိုက်နိုင်ပါသည်။</string>
+    <string name="setup_licenses">လိုင်စင်</string>
+    <string name="setup_licenses_title">အသုံးပြုထားသော ဆော့ဖ်ဝဲနှင့် လိုင်စင်များ</string>
+</resources>

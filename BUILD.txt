@@ -1,0 +1,18 @@
+Burmese Voice Keyboard
+
+The Android source is in app/src/main. The APK includes the INT8 Nara SAR
+acoustic model, its language model and decoder metadata, and ONNX Runtime.
+Processing takes place on the phone. The app includes upstream notices.
+
+Open Terminal in this folder and run the build script.
+
+    ./build-apk.sh
+
+The rebuilt APK appears at build/Burmese-Voice-Keyboard.apk.
+
+The script uses Android SDK platform 35, build tools 36.0.0, and Android
+Studio's bundled JDK. Set ANDROID_HOME and JAVA_HOME if they are installed
+elsewhere. ONNX Runtime for Android is vendored as an AAR in third-party.
+
+The local test signing key in build/signing.p12 is required to update the
+APK already installed on the phone. The build folder is Git-ignored.

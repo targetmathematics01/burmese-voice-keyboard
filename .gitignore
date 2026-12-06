@@ -1,0 +1,5 @@
+/build/
+/Burmese-Voice-Keyboard.apk
+/app/src/main/assets/nara/acoustic.onnx
+/app/src/main/assets/nara/language.lm
+.DS_Store

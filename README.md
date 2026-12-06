@@ -1,0 +1,49 @@
+# Burmese Voice Keyboard (မြန်မာစကား ကီးဘုတ်)
+
+Compact, fully offline **Burmese + English Voice & Touch Keyboard** for Android (`minSdk 26`, `targetSdk 35`), developed by **targetmathematics**.
+
+All speech-to-text processing runs **100% offline on-device** via ONNX Runtime — no internet connection or cloud API required.
+
+---
+
+## Features
+
+- **100% Offline Burmese + English Speech-to-Text:**
+  - Powered by **Nara SAR** (INT8 quantized ONNX acoustic model + 6-gram bilingual language model).
+  - Preserves spoken **English words** in original English (`Facebook`, `meeting`, `computer`, `WiFi`, `OK`, etc.) without forcing Burmese phonetic transliteration.
+  - Pre-warmed ONNX session & live phrase-by-phrase streaming dictation with 60 Hz high-pass noise filtering and adaptive speech-band VAD.
+- **Compact & Responsive Keyboard UI:**
+  - Sleek low-profile Burmese Unicode, Shifted Burmese, English QWERTY, and Symbols layouts.
+  - Tactile **key vibration** + **key click sound** (automatically respects Silent/Vibrate mode).
+  - Smooth **press-and-hold continuous Backspace (`⌫`)** with progressive repeat acceleration.
+  - Standalone full-height practice scratchpad flush with the keyboard.
+
+---
+
+## Prebuilt APK
+
+Download the ready-to-install signed **`Burmese-Voice-Keyboard.apk`** directly from the [GitHub Releases](../../releases) page.
+
+---
+
+## Building from Source
+
+1. Place the Nara SAR model assets (`acoustic.onnx` and `language.lm` from [Releases](../../releases)) into:
+   ```
+   app/src/main/assets/nara/acoustic.onnx
+   app/src/main/assets/nara/language.lm
+   ```
+2. Ensure Android SDK Platform `35`, Build Tools `36.0.0`, and JDK 11+ are installed (`ANDROID_HOME` and `JAVA_HOME`).
+3. Build the signed APK:
+   ```bash
+   ./build-apk.sh
+   ```
+   The signed APK is written to `build/Burmese-Voice-Keyboard.apk`.
+
+---
+
+## Developer & License
+
+- **Developer:** [targetmathematics](https://github.com/targetmathematics01)
+- **License:** [MIT License](LICENSE) for the Android keyboard application source code.
+- **Third-Party Components:** Nara SAR / Meta omniASR-CTC-300M (Apache-2.0) and Microsoft ONNX Runtime (MIT); see `app/src/main/assets/licenses/`.
