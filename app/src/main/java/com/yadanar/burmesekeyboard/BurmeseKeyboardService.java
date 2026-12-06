@@ -273,17 +273,21 @@ public final class BurmeseKeyboardService extends InputMethodService
 
     private static String formatSegmentForEditor(InputConnection editor, String text,
                                                  boolean afterPreviousSegment) {
+        if (text.isEmpty()) {
+            return text;
+        }
         try {
             CharSequence before = editor.getTextBeforeCursor(2, 0);
             if (before != null && before.length() > 0) {
                 char prev = before.charAt(before.length() - 1);
-                boolean prevWhitespace = Character.isWhitespace(prev);
                 char first = text.charAt(0);
-                boolean scriptBoundary =
-                    (isBurmeseLetter(prev) && NaraSyllables.isAsciiAlphaNum(first))
-                    || (NaraSyllables.isAsciiAlphaNum(prev) && isBurmeseLetter(first));
-                if (!prevWhitespace && (afterPreviousSegment || scriptBoundary || prev == '။' || prev == '၊'
-                        || prev == '.' || prev == ',' || prev == '?' || prev == '!')) {
+                boolean openingBefore = Character.isWhitespace(prev)
+                    || prev == '(' || prev == '[' || prev == '{' || prev == '"' || prev == '\''
+                    || prev == '“' || prev == '‘' || prev == '-' || prev == '/' || prev == '@' || prev == '#';
+                boolean closingFirst = first == '။' || first == '၊' || first == '.' || first == ','
+                    || first == '?' || first == '!' || first == ')' || first == ']' || first == '}'
+                    || first == ';' || first == ':' || Character.isWhitespace(first);
+                if (!openingBefore && !closingFirst) {
                     return " " + text;
                 }
             }

@@ -22,7 +22,7 @@ final class NaraDecoder {
     private static final double ALPHA = 0.65;
     private static final double BURMESE_CHAR_BETA = 0.22;
     private static final double ENGLISH_CHAR_BETA = 0.28;
-    private static final double ENGLISH_ENTRY_BONUS = 0.95;
+    private static final double ENGLISH_ENTRY_BONUS = 0.90;
     private static final double SPACE_BETA = 0.12;
     private static final double END_BOUNDARY_WEIGHT = 0.55;
     private static final double INACTIVE = Double.NEGATIVE_INFINITY;
@@ -159,11 +159,11 @@ final class NaraDecoder {
                         long history = lm.append(baseHistory, tokenIds[id]);
                         double stepBonus = ch == ' ' ? SPACE_BETA
                             : (tokScript == SCRIPT_ENGLISH ? ENGLISH_CHAR_BETA : BURMESE_CHAR_BETA);
-                        boolean enteringEnglishWord = NaraSyllables.isAsciiLetter(ch)
-                            && (current.text.isEmpty()
-                                || current.text.charAt(current.text.length() - 1) == ' '
-                                || current.script != SCRIPT_ENGLISH);
-                        if (enteringEnglishWord) {
+                        // Award English word-entry bonus only upon confirming letter #2 so 1-char Latin noise (e.g. "T")
+                        // cannot outscore multi-character Burmese syllables like "ဒီ".
+                        boolean confirmingEnglishWord = current.englishLength == 1
+                            && NaraSyllables.isAsciiLetter(ch);
+                        if (confirmingEnglishWord) {
                             stepBonus += ENGLISH_ENTRY_BONUS;
                         }
                         boolean wordLetter = NaraSyllables.isAsciiLetter(ch)
@@ -296,20 +296,27 @@ final class NaraDecoder {
         }
         if (length == 1) {
             char letter = candidate.text.charAt(candidate.text.length() - 1);
-            if ((letter == 'T' || letter == 't')
-                    && (followedByBurmese || nearBurmese(candidate.text, candidate.text.length() - 1)
-                        || (context != null && (nearBurmese(context.rawBefore, context.rawBefore.length())
-                                               || nextToBurmese(context.rawAfter))))) {
-                return -1.65;
+            boolean burmeseAdjacent = followedByBurmese
+                || nearBurmese(candidate.text, candidate.text.length() - 1)
+                || (context != null && (nearBurmese(context.rawBefore, context.rawBefore.length())
+                                       || nextToBurmese(context.rawAfter)));
+            if ((letter == 'T' || letter == 't' || letter == 'D' || letter == 'd') && burmeseAdjacent) {
+                return -2.10;
+            }
+            if (burmeseAdjacent) {
+                return -1.45;
+            }
+            if (letter != 'I' && letter != 'a' && letter != 'A') {
+                return -0.95;
             }
             return 0;
         }
         EnglishLexicon.Entry word = lexicon.entryAt(candidate.englishNode);
         if (word != null) {
-            return Math.max(.25, Math.min(.8, .5 + .1 * (word.logScore + 6.0)));
+            return Math.max(.35, Math.min(.95, .62 + .1 * (word.logScore + 6.0)));
         }
-        // Unknown complete words and names can still win on the acoustic evidence.
-        return candidate.englishNode >= 0 ? -.65 : -.25;
+        // Penalize truncated English Trie prefixes harder than genuine OOV names.
+        return candidate.englishNode >= 0 ? -1.35 : -0.20;
     }
 
     private static boolean nearBurmese(String text, int end) {
