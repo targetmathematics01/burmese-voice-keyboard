@@ -84,6 +84,7 @@ final class OfflineVoice {
     private static final short[] END_MARKER = new short[0];
 
     private final AssetManager assets;
+    private final OnlineVoice online;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Runnable releaseIdleModel = () -> worker.execute(this::unloadModel);
@@ -91,9 +92,11 @@ final class OfflineVoice {
 
     OfflineVoice(Context context) {
         assets = context.getApplicationContext().getAssets();
+        online = new OnlineVoice(context);
     }
 
     void warmUp() {
+        online.probeSupportAsync();
         main.removeCallbacks(releaseIdleModel);
         if (!worker.isShutdown()) {
             worker.execute(() -> {
@@ -186,15 +189,23 @@ final class OfflineVoice {
             if (session.stopRequested) {
                 post(session, listener::onProcessing);
             }
-            OrtSession.RunOptions options = session.beginInference();
-            if (options == null) {
-                return;
+            String text = null;
+            if (online.isReadyToTry()) {
+                String onlineRaw = online.transcribeSegment(audio, rollingContext, () -> session.cancelled);
+                if (onlineRaw != null && !session.cancelled) {
+                    text = model.polishTranscript(onlineRaw, rollingContext).trim();
+                }
             }
-            String text;
-            try {
-                text = model.transcribe(audio, rollingContext, options, () -> session.cancelled).trim();
-            } finally {
-                session.endInference();
+            if (!hasRecognizedText(text) && !session.cancelled) {
+                OrtSession.RunOptions options = session.beginInference();
+                if (options == null) {
+                    return;
+                }
+                try {
+                    text = model.transcribe(audio, rollingContext, options, () -> session.cancelled).trim();
+                } finally {
+                    session.endInference();
+                }
             }
             if (session.cancelled) {
                 return;

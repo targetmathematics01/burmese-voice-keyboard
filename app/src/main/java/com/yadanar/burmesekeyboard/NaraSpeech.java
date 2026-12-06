@@ -81,7 +81,12 @@ final class NaraSpeech implements AutoCloseable {
             }
             start = end;
         }
-        return corrector.correct(cleanBurmese(Normalizer.normalize(text, Normalizer.Form.NFC)), context);
+        return polishTranscript(text.toString(), context);
+    }
+
+    String polishTranscript(String raw, DictationContext context) {
+        String normalized = cleanBurmese(Normalizer.normalize(raw == null ? "" : raw, Normalizer.Form.NFC));
+        return corrector.correct(normalized, context);
     }
 
     static String cleanBurmese(String raw) {

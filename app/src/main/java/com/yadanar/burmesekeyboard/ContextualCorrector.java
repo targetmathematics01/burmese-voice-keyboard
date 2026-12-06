@@ -15,10 +15,18 @@ final class ContextualCorrector {
 
     private static final Pattern STRAY_STOP = Pattern.compile(
         "(?<![A-Za-z0-9_@./-])([A-Za-z]{3,})[ \\t]+(တ|ဒ|တ်|ဒ်|က်|ပ်)(?=$|[ \\t။၊.!?,])");
-    private static final Pattern DIRECT_T_CHITES = Pattern.compile(
-        "(?<![A-Za-z0-9_@./-])[TtDd][ \\t]+([Cc]hites|staytus)(?![A-Za-z0-9_@/-])");
+    private static final Pattern CROSS_SCRIPT_STATUS = Pattern.compile(
+        "(?<![\\u1039A-Za-z0-9_])(?:စတေး|စတေ|စတ|သတေ|သတ)[ \\t]+(?i:[dt][aeiuo][stz]?|t[ae]s|tus|tes|das|tat)(?![A-Za-z0-9_@/-])");
+    private static final Pattern CROSS_SCRIPT_KEYBOARD = Pattern.compile(
+        "(?<![\\u1039A-Za-z0-9_])(?:ကီး|ခီး)[ \\t]+(?i:bo(?:a?r?d|od)?|b[ou]t|borad)(?![A-Za-z0-9_@/-])");
+    private static final Pattern CROSS_SCRIPT_ANDROID = Pattern.compile(
+        "(?<![\\u1039A-Za-z0-9_])(?:အန်|အန်း)[ \\t]+(?i:dri?oi?d|droi?d)(?![A-Za-z0-9_@/-])");
+    private static final Pattern CROSS_SCRIPT_TELEGRAM = Pattern.compile(
+        "(?<![\\u1039A-Za-z0-9_])(?:တယ်လီ|တလီ)[ \\t]+(?i:gra[mn]|gram)(?![A-Za-z0-9_@/-])");
+    private static final Pattern DIRECT_T_STATUS_VAR = Pattern.compile(
+        "(?<![A-Za-z0-9_@./-])[TtDd][ \\t]+([Cc]hites|staytus|[Tt]ad[aeiu]s|[Ss][td][aeiu][td][aeiu]s|Status)(?![A-Za-z0-9_@/-])");
     private static final Pattern PALATAL_STATUS = Pattern.compile(
-        "(?<![A-Za-z0-9_@./-])([Cc]hites|stat[iu]s|staytus)(?![A-Za-z0-9_@/-])");
+        "(?<![A-Za-z0-9_@./-])([Cc]h[aeiu]t[aeiu]s|stat[iu]s|staytus|[Ss][td][aeiu][td][aeiu]s|[Tt][aeiu]?[td][aeiu]s)(?![A-Za-z0-9_@/-])");
     private static final Pattern ISOLATED_STATES = Pattern.compile(
         "(?<![A-Za-z0-9_@./-])([Ss]tates)(?![A-Za-z0-9_@/-])");
     private static final Pattern ISOLATED_TD = Pattern.compile(
@@ -162,8 +170,17 @@ final class ContextualCorrector {
     }
 
     private String correctPhrases(String text, String before, String after, boolean burmeseMode) {
-        String step1 = replace(text, VOICE_KEYBOARD_VARIANT,
-            m -> isStructured(text, m.start(), m.end()) ? m.group() : "voice keyboard");
+        String step0a = replace(text, CROSS_SCRIPT_STATUS,
+            m -> isStructured(text, m.start(), m.end()) ? m.group() : "Status");
+        String step0b = replace(step0a, CROSS_SCRIPT_KEYBOARD,
+            m -> isStructured(step0a, m.start(), m.end()) ? m.group() : "keyboard");
+        String step0c = replace(step0b, CROSS_SCRIPT_ANDROID,
+            m -> isStructured(step0b, m.start(), m.end()) ? m.group() : "Android");
+        String step0d = replace(step0c, CROSS_SCRIPT_TELEGRAM,
+            m -> isStructured(step0c, m.start(), m.end()) ? m.group() : "Telegram");
+
+        String step1 = replace(step0d, VOICE_KEYBOARD_VARIANT,
+            m -> isStructured(step0d, m.start(), m.end()) ? m.group() : "voice keyboard");
 
         String step2 = replace(step1, SPLIT_KEYBOARD, m ->
             isStructured(step1, m.start(), m.end()) ? m.group() : matchCase(m.group(), "keyboard"));
@@ -177,21 +194,29 @@ final class ContextualCorrector {
             return entry != null ? entry.surface : m.group();
         });
 
-        String step4 = replace(step3, DIRECT_T_CHITES,
-            m -> isStructured(step3, m.start(), m.end()) ? m.group() : "ဒီ status");
+        String step4 = replace(step3, DIRECT_T_STATUS_VAR,
+            m -> isStructured(step3, m.start(), m.end()) ? m.group() : "ဒီ Status");
 
         String step5 = replace(step4, PALATAL_STATUS, m -> {
+            String token = m.group(1);
+            String lower = token.toLowerCase(Locale.ROOT);
             if (isStructured(step4, m.start(), m.end())) {
+                return m.group();
+            }
+            // Keep valid lexicon words (such as "status", "tides", "chutes") untouched here.
+            if (lexicon.contains(lower)) {
                 return m.group();
             }
             String left = leftClause(before, step4, m.start());
             String right = rightClause(after, step4, m.end());
-            boolean hasSignal = m.group(1).equalsIgnoreCase("chites")
-                || m.group(1).equalsIgnoreCase("staytus")
+            if (left.matches(".*(?i)\\b(?:Mr|Ko|Ma|U|Daw|Dr)\\s+$")) {
+                return m.group();
+            }
+            boolean hasSignal = burmeseMode
                 || nearBurmese(left)
                 || nearBurmese(right)
                 || left.matches(".*(?i)(?:^|\\s)[td]\\s*$");
-            return hasSignal ? "status" : m.group();
+            return hasSignal ? "Status" : m.group();
         });
 
         return replace(step5, ISOLATED_STATES, m -> {
@@ -205,7 +230,7 @@ final class ContextualCorrector {
             }
             boolean isolated = !adjacentEnglish(left, right) && !nearEnglishClause(left, right);
             boolean burmeseStatusCue = nearBurmese(left) || nearBurmese(right) || step5.trim().equalsIgnoreCase("states");
-            return isolated && burmeseStatusCue ? "status" : m.group();
+            return isolated && burmeseStatusCue ? "Status" : m.group();
         });
     }
 
