@@ -276,13 +276,21 @@ public final class BurmeseKeyboardService extends InputMethodService
             if (before != null && before.length() > 0) {
                 char prev = before.charAt(before.length() - 1);
                 boolean prevWhitespace = Character.isWhitespace(prev);
-                if (!prevWhitespace && (afterPreviousSegment || prev == '။' || prev == '၊'
+                char first = text.charAt(0);
+                boolean scriptBoundary =
+                    (isBurmeseLetter(prev) && NaraSyllables.isAsciiAlphaNum(first))
+                    || (NaraSyllables.isAsciiAlphaNum(prev) && isBurmeseLetter(first));
+                if (!prevWhitespace && (afterPreviousSegment || scriptBoundary || prev == '။' || prev == '၊'
                         || prev == '.' || prev == ',' || prev == '?' || prev == '!')) {
                     return " " + text;
                 }
             }
         } catch (RuntimeException ignored) {}
         return text;
+    }
+
+    private static boolean isBurmeseLetter(char c) {
+        return NaraSyllables.isBurmeseScript(c) && c != '။' && c != '၊';
     }
 
     private DictationContext readDictationContext(InputConnection editor) {
@@ -292,22 +300,24 @@ public final class BurmeseKeyboardService extends InputMethodService
             return DictationContext.EMPTY;
         }
         try {
-            int limit = DictationContext.WINDOW;
+            int beforeLimit = DictationContext.CONTEXT_BEFORE_CHARS;
+            int afterLimit = DictationContext.CONTEXT_AFTER_CHARS;
             if (Build.VERSION.SDK_INT >= 31) {
-                SurroundingText state = editor.getSurroundingText(limit, limit, 0);
+                SurroundingText state = editor.getSurroundingText(beforeLimit, afterLimit, 0);
                 if (state != null) {
                     CharSequence text = state.getText();
                     int start = Math.min(state.getSelectionStart(), state.getSelectionEnd());
                     int end = Math.max(state.getSelectionStart(), state.getSelectionEnd());
                     if (start >= 0 && end <= text.length()) {
-                        return new DictationContext(text.subSequence(Math.max(0, start - limit), start),
-                            text.subSequence(end, Math.min(text.length(), end + limit)));
+                        return new DictationContext(
+                            text.subSequence(Math.max(0, start - beforeLimit), start),
+                            text.subSequence(end, Math.min(text.length(), end + afterLimit)));
                     }
                     return DictationContext.EMPTY;
                 }
             }
-            return new DictationContext(editor.getTextBeforeCursor(limit, 0),
-                                        editor.getTextAfterCursor(limit, 0));
+            return new DictationContext(editor.getTextBeforeCursor(beforeLimit, 0),
+                                        editor.getTextAfterCursor(afterLimit, 0));
         } catch (RuntimeException error) {
             return DictationContext.EMPTY;
         }

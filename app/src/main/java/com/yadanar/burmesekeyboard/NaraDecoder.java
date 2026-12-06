@@ -33,11 +33,14 @@ final class NaraDecoder {
     private static final int SCRIPT_ENGLISH = 2;
 
     private final NaraLanguageModel lm;
+    private final EnglishLexicon lexicon;
     private final String[] tokens;
     private final int[] tokenIds;
     private final int[] allowedIds;
 
-    NaraDecoder(JSONObject metadata, ByteBuffer languageModel) throws IOException, JSONException {
+    NaraDecoder(JSONObject metadata, ByteBuffer languageModel, EnglishLexicon lexicon)
+            throws IOException, JSONException {
+        this.lexicon = lexicon;
         if (metadata.getInt("blankId") != 0 || metadata.getInt("sampleRate") != 16_000
                 || metadata.getInt("vocabSize") != 9865) {
             throw new IOException("Nara acoustic and decoder configuration do not match");
@@ -67,7 +70,8 @@ final class NaraDecoder {
 
     String decode(float[][] logits, DictationContext context, BooleanSupplier cancelled) {
         SeedState seed = seedHistory(context);
-        Candidate empty = new Candidate("", 0, 0, seed.history, NaraSyllables.initial(), -1, seed.script);
+        Candidate empty = new Candidate("", 0, 0, seed.history, NaraSyllables.initial(),
+                                        -1, seed.script, EnglishLexicon.ROOT, 0);
         empty.blank = 0;
         List<Candidate> active = new ArrayList<>(BEAM);
         active.add(empty);
@@ -162,10 +166,21 @@ final class NaraDecoder {
                         if (enteringEnglishWord) {
                             stepBonus += ENGLISH_ENTRY_BONUS;
                         }
+                        boolean wordLetter = NaraSyllables.isAsciiLetter(ch)
+                            || (current.englishLength > 0 && (ch == '\'' || ch == '-'));
+                        int englishLength = wordLetter ? current.englishLength + 1 : 0;
+                        int englishNode = wordLetter ? lexicon.step(current.englishNode, ch)
+                            : EnglishLexicon.ROOT;
+                        if (wordLetter && current.englishLength >= 2
+                                && current.englishNode >= 0 && englishNode < 0) {
+                            stepBonus -= .3;
+                        } else if (!wordLetter && current.englishLength > 0) {
+                            stepBonus += wordScore(current, context, tokScript == SCRIPT_BURMESE);
+                        }
                         int nextScript = tokScript != SCRIPT_NONE ? tokScript : current.script;
                         dest = new Candidate(extended, current.language + lm.score(history),
                                              current.bonus + stepBonus, lm.retainHistory(history),
-                                             state, id, nextScript);
+                                             state, id, nextScript, englishNode, englishLength);
                         next.put(extended, dest);
                     }
                     dest.letter = addLogScores(dest.letter, source + probability);
@@ -239,7 +254,8 @@ final class NaraDecoder {
         if (trimmed.isEmpty()) {
             return candidate.rank;
         }
-        double rank = candidate.rank - straySingleLatinPenalty(trimmed);
+        double rank = candidate.rank + wordScore(candidate, context, false)
+            - straySingleLatinPenalty(trimmed);
         if (context != null && context.after.length != 0) {
             long continuation = candidate.history;
             int prevScript = candidate.script;
@@ -271,6 +287,48 @@ final class NaraDecoder {
             return rank - 2.0;
         }
         return rank;
+    }
+
+    private double wordScore(Candidate candidate, DictationContext context, boolean followedByBurmese) {
+        int length = candidate.englishLength;
+        if (length == 0) {
+            return 0;
+        }
+        if (length == 1) {
+            char letter = candidate.text.charAt(candidate.text.length() - 1);
+            if ((letter == 'T' || letter == 't')
+                    && (followedByBurmese || nearBurmese(candidate.text, candidate.text.length() - 1)
+                        || (context != null && (nearBurmese(context.rawBefore, context.rawBefore.length())
+                                               || nextToBurmese(context.rawAfter))))) {
+                return -1.65;
+            }
+            return 0;
+        }
+        EnglishLexicon.Entry word = lexicon.entryAt(candidate.englishNode);
+        if (word != null) {
+            return Math.max(.25, Math.min(.8, .5 + .1 * (word.logScore + 6.0)));
+        }
+        // Unknown complete words and names can still win on the acoustic evidence.
+        return candidate.englishNode >= 0 ? -.65 : -.25;
+    }
+
+    private static boolean nearBurmese(String text, int end) {
+        int start = Math.max(0, end - 20);
+        for (int i = end - 1; i >= start; i--) {
+            char c = text.charAt(i);
+            if (c == '။' || c == '.' || c == '!' || c == '?' || c == '\n' || c == '\r') {
+                return false;
+            }
+            if (NaraSyllables.isBurmeseScript(c) && c != '၊') {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean nextToBurmese(String text) {
+        String next = text.trim();
+        return !next.isEmpty() && next.charAt(0) >= '\u1000' && next.charAt(0) <= '\u102a';
     }
 
     private static double straySingleLatinPenalty(String text) {
@@ -374,12 +432,15 @@ final class NaraDecoder {
         final List<NaraSyllables.Tail> syllables;
         final int lastTokenId;
         final int script;
+        final int englishNode;
+        final int englishLength;
         double blank = INACTIVE;
         double letter = INACTIVE;
         double rank;
 
         Candidate(String text, double language, double bonus, long history,
-                  List<NaraSyllables.Tail> syllables, int lastTokenId, int script) {
+                  List<NaraSyllables.Tail> syllables, int lastTokenId, int script,
+                  int englishNode, int englishLength) {
             this.text = text;
             this.language = language;
             this.bonus = bonus;
@@ -387,10 +448,13 @@ final class NaraDecoder {
             this.syllables = syllables;
             this.lastTokenId = lastTokenId;
             this.script = script;
+            this.englishNode = englishNode;
+            this.englishLength = englishLength;
         }
 
         Candidate copy() {
-            return new Candidate(text, language, bonus, history, syllables, lastTokenId, script);
+            return new Candidate(text, language, bonus, history, syllables, lastTokenId, script,
+                                 englishNode, englishLength);
         }
     }
 }

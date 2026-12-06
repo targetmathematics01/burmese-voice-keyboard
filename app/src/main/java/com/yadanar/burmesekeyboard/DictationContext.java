@@ -5,33 +5,58 @@ import java.util.Arrays;
 
 final class DictationContext {
     static final int WINDOW = 24;
+    static final int CONTEXT_BEFORE_CHARS = 320;
+    static final int CONTEXT_AFTER_CHARS = 120;
     static final DictationContext EMPTY = new DictationContext("", "");
     private static final int HISTORY = 5;
     private static final String STOP = "\n\r။.!?";
 
     final int[] before;
     final int[] after;
+    final String rawBefore;
+    final String rawAfter;
 
     DictationContext(CharSequence before, CharSequence after) {
-        this.before = tokens(before, true);
-        this.after = tokens(after, false);
+        this.rawBefore = trimSpan(before, CONTEXT_BEFORE_CHARS, true);
+        this.rawAfter = trimSpan(after, CONTEXT_AFTER_CHARS, false);
+        this.before = tokens(this.rawBefore, true);
+        this.after = tokens(this.rawAfter, false);
     }
 
     boolean isEmpty() {
-        return before.length == 0 && after.length == 0;
+        return before.length == 0 && after.length == 0
+            && rawBefore.isEmpty() && rawAfter.isEmpty();
     }
 
     DictationContext afterSpeech(String text, boolean lastChunk) {
-        return new DictationContext(tokens(text + " ", true), lastChunk ? after : new int[0]);
+        String combined = rawBefore.isEmpty() ? text : (rawBefore + " " + text);
+        String trimmedBefore = trimSpan(combined, CONTEXT_BEFORE_CHARS, true);
+        return new DictationContext(
+            tokens(text + " ", true),
+            lastChunk ? after : new int[0],
+            trimmedBefore,
+            lastChunk ? rawAfter : "");
     }
 
     DictationContext firstChunk(boolean lastChunk) {
-        return lastChunk ? this : new DictationContext(before, new int[0]);
+        return lastChunk ? this : new DictationContext(before, new int[0], rawBefore, "");
     }
 
-    private DictationContext(int[] before, int[] after) {
+    private DictationContext(int[] before, int[] after, String rawBefore, String rawAfter) {
         this.before = before;
         this.after = after;
+        this.rawBefore = rawBefore;
+        this.rawAfter = rawAfter;
+    }
+
+    private static String trimSpan(CharSequence seq, int maxChars, boolean tail) {
+        if (seq == null || seq.length() == 0) {
+            return "";
+        }
+        int len = seq.length();
+        CharSequence sub = len <= maxChars ? seq
+            : (tail ? seq.subSequence(len - maxChars, len) : seq.subSequence(0, maxChars));
+        return Normalizer.normalize(sub, Normalizer.Form.NFC);
     }
 
     static boolean hasBoundary(String text) {

@@ -98,7 +98,8 @@ public final class SetupActivity extends Activity {
         practice.setTextSize(16);
         practice.setTextColor(Ui.INK);
         practice.setHintTextColor(Ui.MUTED);
-        practice.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        practice.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         practice.setTypeface(Typeface.DEFAULT);
         practice.setGravity(Gravity.TOP | Gravity.START);
         practice.setVerticalScrollBarEnabled(true);

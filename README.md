@@ -12,6 +12,7 @@ All speech-to-text processing runs **100% offline on-device** via ONNX Runtime â
   - Powered by **Nara SAR** (INT8 quantized ONNX acoustic model + 6-gram bilingual language model).
   - Preserves spoken **English words** in original English (`Facebook`, `meeting`, `computer`, `WiFi`, `OK`, etc.) without forcing Burmese phonetic transliteration.
   - Pre-warmed ONNX session & live phrase-by-phrase streaming dictation with 60 Hz high-pass noise filtering and adaptive speech-band VAD.
+  - An offline English lexicon guides ambiguous spellings. Contextual checks correct common English misrecognitions and Burmese particles before inserting each speech segment.
 - **Compact & Responsive Keyboard UI:**
   - Sleek low-profile Burmese Unicode, Shifted Burmese, English QWERTY, and Symbols layouts.
   - Tactile **key vibration** + **key click sound** (automatically respects Silent/Vibrate mode).
@@ -28,10 +29,10 @@ Download the ready-to-install signed **`Burmese-Voice-Keyboard.apk`** directly f
 
 ## Building from Source
 
-1. Place the Nara SAR model assets (`acoustic.onnx` and `language.lm` from [Releases](../../releases)) into:
-   ```
-   app/src/main/assets/nara/acoustic.onnx
-   app/src/main/assets/nara/language.lm
+1. Download `Burmese-Voice-Keyboard.apk` from [Releases](../../releases) and extract its Nara SAR model assets if they are missing.
+   ```bash
+   unzip -p Burmese-Voice-Keyboard.apk assets/nara/acoustic.onnx > app/src/main/assets/nara/acoustic.onnx
+   unzip -p Burmese-Voice-Keyboard.apk assets/nara/language.lm > app/src/main/assets/nara/language.lm
    ```
 2. Ensure Android SDK Platform `35`, Build Tools `36.0.0`, and JDK 11+ are installed (`ANDROID_HOME` and `JAVA_HOME`).
 3. Build the signed APK:
