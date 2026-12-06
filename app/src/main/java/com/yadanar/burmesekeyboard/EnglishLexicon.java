@@ -295,6 +295,35 @@ final class EnglishLexicon {
         return dedup.toString();
     }
 
+    List<String> suggestPrefix(String rawPrefix, int limit) {
+        if (rawPrefix == null || rawPrefix.length() < 2) {
+            return java.util.Collections.emptyList();
+        }
+        String p = rawPrefix.toLowerCase(Locale.ROOT);
+        List<Entry> matches = new ArrayList<>(limit * 2);
+        int maxLen = Math.min(MAX_INDEXED_LEN, p.length() + 9);
+        for (int len = p.length(); len <= maxLen; len++) {
+            Entry[] bucket = byLength[len];
+            if (bucket == null) {
+                continue;
+            }
+            for (Entry e : bucket) {
+                if (e.lower.startsWith(p)) {
+                    matches.add(e);
+                }
+            }
+        }
+        matches.sort((a, b) -> Float.compare(b.logScore, a.logScore));
+        List<String> out = new ArrayList<>(Math.min(limit, matches.size()));
+        for (int i = 0; i < matches.size() && out.size() < limit; i++) {
+            String s = matches.get(i).surface;
+            if (!out.contains(s)) {
+                out.add(s);
+            }
+        }
+        return out;
+    }
+
     static boolean isAsciiVowel(char c) {
         return c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' || c == 'y';
     }

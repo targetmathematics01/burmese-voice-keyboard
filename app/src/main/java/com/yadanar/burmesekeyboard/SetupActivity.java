@@ -270,6 +270,7 @@ public final class SetupActivity extends Activity {
         for (String name : new String[]{
                 "nara/NOTICE", "nara/ATTRIBUTION.md", "nara/THIRD_PARTY.md", "nara/LICENSE",
                 "nara/Meta-omniASR-LICENSE.txt", "nara/fairseq2-MIT.txt",
+                "mboard/LICENSE", "mboard/BurmeseWords-LICENSE.txt", "mboard/Unicode-LICENSE.txt",
                 "onnxruntime/LICENSE", "onnxruntime/ThirdPartyNotices.txt"}) {
             try (InputStream license = getAssets().open("licenses/" + name)) {
                 ByteArrayOutputStream bytes = new ByteArrayOutputStream();

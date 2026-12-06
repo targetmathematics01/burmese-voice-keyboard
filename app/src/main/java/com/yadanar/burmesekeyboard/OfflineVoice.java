@@ -5,8 +5,6 @@ import android.content.res.AssetManager;
 import android.media.AudioFormat;
 import android.media.AudioRecord;
 import android.media.MediaRecorder;
-import android.media.audiofx.AcousticEchoCanceler;
-import android.media.audiofx.NoiseSuppressor;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
@@ -188,7 +186,16 @@ final class OfflineVoice {
         worker.shutdown();
     }
 
-    private void ensurePolisher() throws IOException {
+    synchronized VoicePolisher getPolisher() {
+        if (polisher == null) {
+            try {
+                polisher = new VoicePolisher(assets);
+            } catch (IOException ignored) {}
+        }
+        return polisher;
+    }
+
+    private synchronized void ensurePolisher() throws IOException {
         if (polisher == null) {
             polisher = new VoicePolisher(assets);
         }
@@ -355,26 +362,6 @@ final class OfflineVoice {
             .setBufferSizeInBytes(Math.max(minBytes, FRAME * 2 * 16))
             .build();
 
-        NoiseSuppressor ns = null;
-        AcousticEchoCanceler aec = null;
-        try {
-            int sessionId = mic.getAudioSessionId();
-            if (NoiseSuppressor.isAvailable()) {
-                ns = NoiseSuppressor.create(sessionId);
-                if (ns != null) {
-                    ns.setEnabled(true);
-                }
-            }
-            if (AcousticEchoCanceler.isAvailable()) {
-                aec = AcousticEchoCanceler.create(sessionId);
-                if (aec != null) {
-                    aec.setEnabled(true);
-                }
-            }
-        } catch (RuntimeException ignored) {
-            // Optional hardware DSP effects may be unavailable on some devices.
-        }
-
         try {
             mic.startRecording();
             if (mic.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) {
@@ -382,16 +369,6 @@ final class OfflineVoice {
             }
             streamPhrases(mic, session, segments, hadVoiceAttempt, listener);
         } finally {
-            try {
-                if (ns != null) {
-                    ns.release();
-                }
-            } catch (RuntimeException ignored) {}
-            try {
-                if (aec != null) {
-                    aec.release();
-                }
-            } catch (RuntimeException ignored) {}
             try {
                 if (mic.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
                     mic.stop();
@@ -405,7 +382,6 @@ final class OfflineVoice {
     private void streamPhrases(AudioRecord mic, Session session, BlockingQueue<short[]> segments,
                                boolean[] hadVoiceAttempt, Listener listener) {
         short[] rawFrame = new short[FRAME];
-        short[] filteredFrame = new short[FRAME];
         short[][] preRoll = new short[PRE_ROLL_FRAMES][FRAME];
         int preRollIndex = 0;
         int preRollFilled = 0;
@@ -437,21 +413,14 @@ final class OfflineVoice {
                 Arrays.fill(rawFrame, read, FRAME, (short) 0);
             }
 
-            // High-pass filter removes DC offset & finger-tap/wind rumble (< 60 Hz);
-            // pre-emphasized energy highlights 300-4000 Hz Burmese speech formants for VAD.
+            // Compute 60 Hz HPF + pre-emphasis strictly for VAD/meter so initial plosive bursts
+            // ("ပ", "တ", "က", "စ") are preserved in clean raw PCM for speech decoders.
             double speechBandSq = 0.0;
             for (int i = 0; i < read; i++) {
                 double x = rawFrame[i];
                 double y = 0.9767 * (hpPrevY + x - hpPrevX);
                 hpPrevX = x;
                 hpPrevY = y;
-                int clamped = (int) Math.round(y);
-                if (clamped > Short.MAX_VALUE) {
-                    clamped = Short.MAX_VALUE;
-                } else if (clamped < Short.MIN_VALUE) {
-                    clamped = Short.MIN_VALUE;
-                }
-                filteredFrame[i] = (short) clamped;
 
                 double emph = y - 0.95 * preEmphPrev;
                 preEmphPrev = y;
@@ -482,8 +451,8 @@ final class OfflineVoice {
             boolean voiced = speechRms >= (inSpeech ? sustainThreshold : onsetThreshold);
 
             if (!inSpeech) {
-                // Save frame into pre-roll circular buffer
-                System.arraycopy(filteredFrame, 0, preRoll[preRollIndex], 0, FRAME);
+                // Save clean raw frame into pre-roll circular buffer
+                System.arraycopy(rawFrame, 0, preRoll[preRollIndex], 0, FRAME);
                 preRollIndex = (preRollIndex + 1) % PRE_ROLL_FRAMES;
                 if (preRollFilled < PRE_ROLL_FRAMES) {
                     preRollFilled++;
@@ -518,7 +487,7 @@ final class OfflineVoice {
                 }
             } else {
                 if (phraseLen + read <= phraseBuffer.length) {
-                    System.arraycopy(filteredFrame, 0, phraseBuffer, phraseLen, read);
+                    System.arraycopy(rawFrame, 0, phraseBuffer, phraseLen, read);
                     phraseLen += read;
                 }
                 if (voiced) {

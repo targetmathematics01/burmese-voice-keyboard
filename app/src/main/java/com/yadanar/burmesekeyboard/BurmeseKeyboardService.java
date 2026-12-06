@@ -15,6 +15,12 @@ import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
 import android.view.inputmethod.SurroundingText;
 
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Locale;
+
 public final class BurmeseKeyboardService extends InputMethodService
         implements KeyboardView.Actions {
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -24,12 +30,17 @@ public final class BurmeseKeyboardService extends InputMethodService
     };
     private KeyboardView keyboard;
     private OfflineVoice voice;
+    private volatile EmojiCatalog emojiCatalog;
     private OfflineVoice.Session session;
     private KeyboardView.Voice voiceState = KeyboardView.Voice.IDLE;
     private KeyboardView.Layout language = KeyboardView.Layout.BURMESE;
     private KeyboardView.Layout normalLanguage = KeyboardView.Layout.BURMESE;
     private boolean symbols;
     private boolean shift;
+    private boolean emojiMode;
+    private int emojiCategory = -1;
+    private boolean emojiSearchMode;
+    private final StringBuilder emojiSearchQuery = new StringBuilder();
     private boolean password;
     private boolean inputVisible;
     private int message;
@@ -40,6 +51,18 @@ public final class BurmeseKeyboardService extends InputMethodService
     public void onCreate() {
         super.onCreate();
         voice = new OfflineVoice(this);
+        new Thread(() -> {
+            voice.getPolisher();
+            try {
+                emojiCatalog = new EmojiCatalog(this);
+                if (emojiMode || emojiSearchMode) {
+                    main.post(() -> {
+                        renderKeys();
+                        refreshSuggestions();
+                    });
+                }
+            } catch (IOException ignored) {}
+        }, "DictationAssetsInit").start();
     }
 
     @Override
@@ -65,8 +88,12 @@ public final class BurmeseKeyboardService extends InputMethodService
             && ((info.inputType & InputType.TYPE_MASK_CLASS) == InputType.TYPE_CLASS_NUMBER
             || (info.inputType & InputType.TYPE_MASK_CLASS) == InputType.TYPE_CLASS_PHONE);
         shift = false;
+        emojiMode = false;
+        emojiSearchMode = false;
+        emojiSearchQuery.setLength(0);
         renderKeys();
         renderVoice();
+        refreshSuggestions();
     }
 
     @Override
@@ -77,6 +104,7 @@ public final class BurmeseKeyboardService extends InputMethodService
             voice.warmUp();
         }
         renderVoice();
+        refreshSuggestions();
     }
 
     @Override
@@ -116,29 +144,51 @@ public final class BurmeseKeyboardService extends InputMethodService
                 && (oldStart != newStart || oldEnd != newEnd)) {
             cancelVoice();
         }
+        refreshSuggestions();
     }
 
     @Override
     public void type(String text) {
         cancelVoice();
+        if (emojiSearchMode) {
+            if (!" ".equals(text) || emojiSearchQuery.length() > 0) {
+                emojiSearchQuery.append(text);
+                refreshSuggestions();
+            }
+            return;
+        }
         InputConnection editor = getCurrentInputConnection();
         if (editor == null) {
             return;
         }
+        ignoreSelectionUntil = SystemClock.uptimeMillis() + 250;
         editor.commitText(text, 1);
         if (shift && language == KeyboardView.Layout.ENGLISH && !symbols && !text.equals(" ")) {
             shift = false;
             renderKeys();
         }
+        refreshSuggestions();
     }
 
     @Override
     public void delete() {
         cancelVoice();
+        if (emojiSearchMode) {
+            int len = emojiSearchQuery.length();
+            if (len > 0) {
+                int before = Character.codePointBefore(emojiSearchQuery, len);
+                emojiSearchQuery.setLength(len - Character.charCount(before));
+                refreshSuggestions();
+            } else {
+                stopEmojiSearch();
+            }
+            return;
+        }
         InputConnection editor = getCurrentInputConnection();
         if (editor == null) {
             return;
         }
+        ignoreSelectionUntil = SystemClock.uptimeMillis() + 250;
         CharSequence selected = editor.getSelectedText(0);
         if (selected != null && selected.length() != 0) {
             editor.commitText("", 1);
@@ -149,11 +199,24 @@ public final class BurmeseKeyboardService extends InputMethodService
                 before.charAt(length - 2), before.charAt(length - 1)) ? 2 : 1;
             editor.deleteSurroundingText(units, 0);
         }
+        refreshSuggestions();
     }
 
     @Override
     public void enter() {
         cancelVoice();
+        if (emojiSearchMode) {
+            EmojiCatalog cat = emojiCatalog;
+            if (cat != null) {
+                List<String> hits = cat.search(emojiSearchQuery.toString(), 1);
+                if (!hits.isEmpty()) {
+                    pickEmoji(hits.get(0));
+                    return;
+                }
+            }
+            stopEmojiSearch();
+            return;
+        }
         if (!sendDefaultEditorAction(true)) {
             sendKeyChar('\n');
         }
@@ -174,15 +237,94 @@ public final class BurmeseKeyboardService extends InputMethodService
         }
         shift = false;
         symbols = false;
+        emojiMode = false;
         renderKeys();
         renderVoice();
+        refreshSuggestions();
     }
 
     @Override
     public void toggleSymbols() {
         symbols = !symbols;
         shift = false;
+        emojiMode = false;
         renderKeys();
+        refreshSuggestions();
+    }
+
+    @Override
+    public void toggleEmoji() {
+        cancelVoice();
+        if (emojiSearchMode) {
+            stopEmojiSearch();
+            return;
+        }
+        emojiMode = !emojiMode;
+        if (emojiMode) {
+            symbols = false;
+        }
+        renderKeys();
+        refreshSuggestions();
+    }
+
+    @Override
+    public void startEmojiSearch() {
+        emojiMode = false;
+        emojiSearchMode = true;
+        emojiSearchQuery.setLength(0);
+        renderKeys();
+        refreshSuggestions();
+    }
+
+    @Override
+    public void stopEmojiSearch() {
+        emojiSearchMode = false;
+        emojiSearchQuery.setLength(0);
+        if (keyboard != null) {
+            keyboard.hideEmojiSearch();
+        }
+        renderKeys();
+        refreshSuggestions();
+    }
+
+    @Override
+    public void selectEmojiCategory(int categoryIndex) {
+        emojiCategory = categoryIndex;
+        renderKeys();
+    }
+
+    @Override
+    public void pickEmoji(String glyph) {
+        cancelVoice();
+        EmojiCatalog cat = emojiCatalog;
+        if (cat != null) {
+            cat.recordUsed(glyph);
+        }
+        InputConnection editor = getCurrentInputConnection();
+        if (editor != null) {
+            ignoreSelectionUntil = SystemClock.uptimeMillis() + 250;
+            editor.commitText(glyph, 1);
+        }
+        if (emojiSearchMode) {
+            stopEmojiSearch();
+        } else if (emojiMode && emojiCategory < 0) {
+            renderKeys();
+        }
+    }
+
+    @Override
+    public void pickSuggestion(KeyboardView.Suggestion item) {
+        cancelVoice();
+        InputConnection editor = getCurrentInputConnection();
+        if (editor == null) {
+            return;
+        }
+        ignoreSelectionUntil = SystemClock.uptimeMillis() + 250;
+        if (item.replaceChars > 0) {
+            editor.deleteSurroundingText(item.replaceChars, 0);
+        }
+        editor.commitText(item.appendSpace ? item.word + " " : item.word, 1);
+        refreshSuggestions();
     }
 
     @Override
@@ -196,6 +338,13 @@ public final class BurmeseKeyboardService extends InputMethodService
         if (password) {
             showMessage(R.string.voice_password);
             return;
+        }
+        if (emojiSearchMode) {
+            stopEmojiSearch();
+        }
+        if (emojiMode) {
+            emojiMode = false;
+            renderKeys();
         }
         if (voiceState == KeyboardView.Voice.LISTENING) {
             session.stop();
@@ -352,8 +501,84 @@ public final class BurmeseKeyboardService extends InputMethodService
         if (keyboard == null) {
             return;
         }
+        if (emojiMode) {
+            keyboard.renderEmoji(emojiCatalog, emojiCategory, language);
+            return;
+        }
         keyboard.renderKeys(symbols ? KeyboardView.Layout.SYMBOLS : language,
                             language, shift, editorActionLabel());
+    }
+
+    private void refreshSuggestions() {
+        if (keyboard == null) {
+            return;
+        }
+        if (emojiSearchMode) {
+            EmojiCatalog cat = emojiCatalog;
+            String q = emojiSearchQuery.toString();
+            List<String> hits = cat != null ? cat.search(q, 24) : Collections.emptyList();
+            keyboard.showEmojiSearch(q, hits);
+            return;
+        }
+        if (password || emojiMode || voiceState != KeyboardView.Voice.IDLE) {
+            keyboard.setSuggestions(Collections.emptyList());
+            return;
+        }
+        VoicePolisher p = voice != null ? voice.getPolisher() : null;
+        InputConnection editor = getCurrentInputConnection();
+        if (p == null || editor == null) {
+            keyboard.setSuggestions(Collections.emptyList());
+            return;
+        }
+        CharSequence rawBefore = editor.getTextBeforeCursor(40, 0);
+        String before = rawBefore != null ? rawBefore.toString() : "";
+        if (before.isEmpty()) {
+            keyboard.setSuggestions(Collections.emptyList());
+            return;
+        }
+        List<KeyboardView.Suggestion> list = new ArrayList<>(4);
+        int end = before.length();
+        char last = before.charAt(end - 1);
+
+        if (NaraSyllables.isAsciiLetter(last)) {
+            int start = end;
+            while (start > 0 && NaraSyllables.isAsciiLetter(before.charAt(start - 1))) {
+                start--;
+            }
+            String prefix = before.substring(start, end);
+            if (prefix.length() >= 2) {
+                for (String w : p.english.suggestPrefix(prefix, 4)) {
+                    list.add(new KeyboardView.Suggestion(w, prefix.length(), true));
+                }
+            }
+        } else if (last == ' ' && p.burmese != null) {
+            String trimmed = before.trim();
+            if (!trimmed.isEmpty() && NaraSyllables.isAsciiLetter(trimmed.charAt(trimmed.length() - 1))) {
+                String[] parts = trimmed.split("\\s+");
+                String prev1 = parts.length >= 1 ? parts[parts.length - 1].toLowerCase(Locale.ROOT) : null;
+                String prev2 = parts.length >= 2
+                    ? (parts[parts.length - 2] + " " + parts[parts.length - 1]).toLowerCase(Locale.ROOT)
+                    : null;
+                for (String w : p.burmese.suggestEnglishNext(prev2, prev1, 4)) {
+                    list.add(new KeyboardView.Suggestion(w, 0, true));
+                }
+            }
+        } else if (NaraSyllables.isBurmeseScript(last) && p.burmese != null) {
+            int start = end;
+            while (start > 0 && NaraSyllables.isBurmeseScript(before.charAt(start - 1)) && end - start < 10) {
+                start--;
+            }
+            String span = before.substring(start, end);
+            for (int prefLen = Math.min(5, span.length()); prefLen >= 2 && list.isEmpty(); prefLen--) {
+                String pref = span.substring(span.length() - prefLen);
+                for (String w : p.burmese.suggestPrefix(pref, 4)) {
+                    if (!w.equals(pref)) {
+                        list.add(new KeyboardView.Suggestion(w, prefLen, false));
+                    }
+                }
+            }
+        }
+        keyboard.setSuggestions(list);
     }
 
     private void renderVoice() {

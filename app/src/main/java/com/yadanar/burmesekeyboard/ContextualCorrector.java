@@ -83,10 +83,24 @@ final class ContextualCorrector {
     private static final Pattern OTHER_SUBJECT = Pattern.compile(
         "[^\\s]\\s+(?:ကျွန်တော်|ကျွန်မ|ကျနော်|ကျမ|သူမ|သူတို့|သူ|ငါတို့|ငါ|မင်းတို့|မင်း)\\s*$");
 
+    private static final Pattern ISOLATED_STRESS = Pattern.compile(
+        "(?<![A-Za-z0-9_@./-])([Ss]tress)(?![A-Za-z0-9_@/-])");
+    private static final Pattern STATUS_POST_CONTEXT = Pattern.compile(
+        "(?i)(?:voice\\s+keyboard|keyboard|facebook|status|တင်|ရေး|ဖတ်|ဒီ\\s*$)");
+    private static final Pattern STRESS_HEALTH_TAIL = Pattern.compile(
+        "^(?:များ|ပိ|ယူ|ပြေ|လျှော့|ဖြစ်|ဝင်|ခံ)");
+    private static final Pattern BURMESE_TOKEN = Pattern.compile("[\\u1000-\\u104f]{4,}");
+
     private final EnglishLexicon lexicon;
+    private final BurmeseLexicon burmeseLexicon;
 
     ContextualCorrector(EnglishLexicon lexicon) {
+        this(lexicon, null);
+    }
+
+    ContextualCorrector(EnglishLexicon lexicon, BurmeseLexicon burmeseLexicon) {
         this.lexicon = lexicon;
+        this.burmeseLexicon = burmeseLexicon;
     }
 
     String correct(String utterance, DictationContext context) {
@@ -97,12 +111,43 @@ final class ContextualCorrector {
         String after = context != null ? context.rawAfter : "";
         boolean burmeseMode = context == null || context.burmeseKeyboard;
 
-        String fused = absorbStrayStops(utterance, before, after);
+        String icuFixed = burmeseLexicon != null ? burmeseLexicon.applyKnownCorrections(utterance) : utterance;
+        String fused = absorbStrayStops(icuFixed, before, after);
         String phrases = correctPhrases(fused, before, after, burmeseMode);
         String demonstratives = convertStrayDemonstrative(phrases, before, after);
-        String english = correctEnglish(demonstratives, before, after);
+        String stressFixed = correctContextualStress(demonstratives, before, after);
+        String english = correctEnglish(stressFixed, before, after);
         String numerals = correctNumerals(english);
-        return correctParticles(numerals, before, after);
+        String particles = correctParticles(numerals, before, after);
+        return burmeseLexicon != null ? correctBurmeseOov(particles, after) : particles;
+    }
+
+    private static String correctContextualStress(String text, String before, String after) {
+        return replace(text, ISOLATED_STRESS, m -> {
+            if (isStructured(text, m.start(), m.end())) {
+                return m.group();
+            }
+            String left = leftClause(before, text, m.start());
+            String right = rightClause(after, text, m.end());
+            if (STRESS_HEALTH_TAIL.matcher(right.trim()).find()) {
+                return m.group();
+            }
+            String nearby = left + " " + right;
+            boolean hasStatusCue = STATUS_POST_CONTEXT.matcher(nearby).find()
+                || (before != null && STATUS_POST_CONTEXT.matcher(before).find());
+            boolean hasDemonstrative = left.matches(".*(?:ဒီ|အဲဒီ|အဲ့ဒီ)\\s*$");
+            boolean actionCue = nearby.matches(".*(?i)(?:voice\\s+keyboard|keyboard|facebook|status|တင်|ရေး).*");
+            return (hasDemonstrative && actionCue) || (hasDemonstrative && right.trim().startsWith("ကို"))
+                ? (hasStatusCue ? "Status" : m.group())
+                : m.group();
+        });
+    }
+
+    private String correctBurmeseOov(String text, String after) {
+        return replace(text, BURMESE_TOKEN, m -> {
+            String right = rightClause(after, text, m.end());
+            return burmeseLexicon.correctOovToken(m.group(), right);
+        });
     }
 
     private String absorbStrayStops(String text, String before, String after) {

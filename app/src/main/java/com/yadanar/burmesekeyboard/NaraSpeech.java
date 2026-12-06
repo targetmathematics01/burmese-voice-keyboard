@@ -46,7 +46,7 @@ final class NaraSpeech implements AutoCloseable {
 
     NaraSpeech(AssetManager assets, VoicePolisher polisher) throws IOException, JSONException, OrtException {
         this.polisher = polisher;
-        decoder = new NaraDecoder(readMetadata(assets), map(assets, "language.lm"), polisher.lexicon);
+        decoder = new NaraDecoder(readMetadata(assets), map(assets, "language.lm"), polisher.english);
         model = map(assets, "acoustic.onnx");
         environment = OrtEnvironment.getEnvironment();
         try (OrtSession.SessionOptions options = new OrtSession.SessionOptions()) {
