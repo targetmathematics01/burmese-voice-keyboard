@@ -346,6 +346,10 @@ final class ContextualCorrector {
             if (entry.lower.charAt(0) != firstChar || Math.abs(entry.lower.length() - word.length()) > maxDist) {
                 continue;
             }
+            // Never overwrite an unknown capitalized proper name (e.g., "Sofia") with a lowercase noun ("sofa").
+            if (capitalized && !Character.isUpperCase(entry.surface.charAt(0))) {
+                continue;
+            }
             int distance = editDistance(word, entry.lower);
             if (distance > maxDist) {
                 continue;

@@ -316,7 +316,13 @@ final class NaraDecoder {
             return Math.max(.35, Math.min(.95, .62 + .1 * (word.logScore + 6.0)));
         }
         // Penalize truncated English Trie prefixes harder than genuine OOV names.
-        return candidate.englishNode >= 0 ? -1.35 : -0.20;
+        if (candidate.englishNode >= 0) {
+            return -1.35;
+        }
+        int wordStart = candidate.text.length() - length;
+        boolean capitalized = wordStart >= 0 && wordStart < candidate.text.length()
+            && Character.isUpperCase(candidate.text.charAt(wordStart));
+        return capitalized ? 0.0 : -0.20;
     }
 
     private static boolean nearBurmese(String text, int end) {

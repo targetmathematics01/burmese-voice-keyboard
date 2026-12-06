@@ -25,16 +25,15 @@ import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 
 /**
- * Zero-API-key, zero-toggle hybrid recognizer that tries Android's built-in bilingual
- * SpeechRecognizer (Android 13+ EXTRA_AUDIO_SOURCE PCM pipe) when online and seamlessly
- * yields back to the captured PCM buffer for offline Nara SAR decoding on any failure.
+ * Zero-API-key, zero-toggle hybrid recognizer that streams captured PCM audio to Android's
+ * built-in SpeechRecognizer (auto-routing between Burmese and English without any toggle)
+ * and yields immediately back to offline Nara SAR on any network or empty response.
  */
 final class OnlineVoice {
     private static final String TAG = "BurmeseDictation";
@@ -42,17 +41,13 @@ final class OnlineVoice {
     private static final String GOOGLE_TTS_CLS =
         "com.google.android.apps.speech.tts.googletts.service.GoogleTTSRecognitionService";
     private static final int SAMPLE_RATE = 16_000;
-    private static final int PIPE_TIMEOUT_MS = 4_500;
+    private static final int PIPE_TIMEOUT_MS = 4_000;
     private static final int TRAILING_SILENCE_SAMPLES = SAMPLE_RATE * 2 / 5; // 400 ms EOS pad
-
-    private static final ArrayList<String> ALLOWED_LANGUAGES = new ArrayList<>(
-        Arrays.asList("my-MM", "en-US"));
 
     private final Context appContext;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ComponentName preferredService;
     private volatile boolean pipeSupported = Build.VERSION.SDK_INT >= 33;
-    private volatile boolean languageSwitchSupported = true;
     private volatile boolean checkedSupport;
 
     OnlineVoice(Context context) {
@@ -76,12 +71,12 @@ final class OnlineVoice {
                 return;
             }
             try {
-                Intent probeIntent = buildIntent(DictationContext.EMPTY, false);
+                Intent probeIntent = buildIntent("en-US", DictationContext.EMPTY);
                 probe.checkRecognitionSupport(probeIntent, appContext.getMainExecutor(),
                     new android.speech.RecognitionSupportCallback() {
                         @Override
                         public void onSupportResult(android.speech.RecognitionSupport support) {
-                            Log.i(TAG, "OnlineSpeech support online=" + support.getOnlineLanguages()
+                            Log.i(TAG, "OnlineSpeech[en-US] online=" + support.getOnlineLanguages()
                                 + " installed=" + support.getInstalledOnDeviceLanguages()
                                 + " service=" + preferredService);
                             probe.destroy();
@@ -110,15 +105,26 @@ final class OnlineVoice {
     }
 
     /**
-     * Streams a pre-captured speech segment to Android SpeechRecognizer via EXTRA_AUDIO_SOURCE.
-     * Returns recognized text or {@code null} when unavailable / errored so OfflineVoice can
-     * immediately run Nara SAR on the same audio buffer.
+     * Streams a pre-captured speech segment to Android SpeechRecognizer.
+     * Automatically tries primary locale then alternate locale ("en-US" <-> "my-MM") if the
+     * first locale returns an empty transcript, with zero user toggles.
      */
     String transcribeSegment(short[] pcm, DictationContext context, BooleanSupplier cancelled) {
         if (!isReadyToTry() || pcm == null || pcm.length == 0 || cancelled.getAsBoolean()) {
             return null;
         }
+        String primary = inferPreferredLocale(context);
+        String secondary = "en-US".equals(primary) ? "my-MM" : "en-US";
 
+        String result = recognizeWithLocale(primary, pcm, context, cancelled);
+        if (result == null && isReadyToTry() && !cancelled.getAsBoolean()) {
+            result = recognizeWithLocale(secondary, pcm, context, cancelled);
+        }
+        return result;
+    }
+
+    private String recognizeWithLocale(String locale, short[] pcm, DictationContext context,
+                                       BooleanSupplier cancelled) {
         ParcelFileDescriptor[] pipe;
         try {
             pipe = ParcelFileDescriptor.createPipe();
@@ -160,7 +166,7 @@ final class OnlineVoice {
 
                 @Override
                 public void onPartialResults(Bundle partialResults) {
-                    String text = firstMatch(partialResults);
+                    String text = firstNonEmptyMatch(partialResults);
                     if (text != null) {
                         partialResult.set(text);
                     }
@@ -168,9 +174,14 @@ final class OnlineVoice {
 
                 @Override
                 public void onResults(Bundle results) {
-                    String text = firstMatch(results);
-                    String detected = results != null ? results.getString(SpeechRecognizer.DETECTED_LANGUAGE) : null;
-                    Log.i(TAG, "OnlineVoice result lang=" + detected + " len=" + (text != null ? text.length() : 0));
+                    ArrayList<String> matches = results != null
+                        ? results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION) : null;
+                    float[] scores = results != null
+                        ? results.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES) : null;
+                    String text = firstNonEmptyMatch(results);
+                    Log.i(TAG, "OnlineVoice[" + locale + "] matches=" + matches
+                        + " scores=" + (scores != null ? Arrays.toString(scores) : "null")
+                        + " partial=" + partialResult.get());
                     bestResult.set(text != null ? text : partialResult.get());
                     cleanupRecognizer(recognizer, readSide, activeRef);
                     done.countDown();
@@ -178,18 +189,16 @@ final class OnlineVoice {
 
                 @Override
                 public void onError(int error) {
-                    Log.w(TAG, "OnlineVoice error=" + error + " partial=" + (partialResult.get() != null));
+                    Log.w(TAG, "OnlineVoice[" + locale + "] error=" + error
+                        + " partial=" + partialResult.get());
                     if (error == SpeechRecognizer.ERROR_AUDIO
                             || error == SpeechRecognizer.ERROR_CLIENT
                             || error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
-                        // Device service does not accept EXTRA_AUDIO_SOURCE pipe; disable pipe fast-path.
                         pipeSupported = false;
-                    } else if (error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED
-                            || error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE) {
-                        languageSwitchSupported = false;
                     }
                     if (bestResult.get() == null && partialResult.get() != null
-                            && (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)) {
+                            && (error == SpeechRecognizer.ERROR_NO_MATCH
+                                || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)) {
                         bestResult.set(partialResult.get());
                     }
                     cleanupRecognizer(recognizer, readSide, activeRef);
@@ -198,7 +207,7 @@ final class OnlineVoice {
             });
 
             try {
-                Intent intent = buildIntent(context, languageSwitchSupported);
+                Intent intent = buildIntent(locale, context);
                 intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, readSide);
                 intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, SAMPLE_RATE);
                 intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1);
@@ -219,12 +228,12 @@ final class OnlineVoice {
                     main.post(() -> cleanupRecognizer(activeRef.get(), readSide, activeRef));
                     return null;
                 }
-                if (done.await(100, TimeUnit.MILLISECONDS)) {
+                if (done.await(80, TimeUnit.MILLISECONDS)) {
                     break;
                 }
             }
             if (done.getCount() > 0) {
-                Log.w(TAG, "OnlineVoice timed out; falling back to offline Nara");
+                Log.w(TAG, "OnlineVoice[" + locale + "] timed out");
                 main.post(() -> cleanupRecognizer(activeRef.get(), readSide, activeRef));
             }
         } catch (InterruptedException interrupted) {
@@ -239,23 +248,13 @@ final class OnlineVoice {
         return out != null && !out.trim().isEmpty() ? out.trim() : null;
     }
 
-    private Intent buildIntent(DictationContext context, boolean enableSwitch) {
+    private Intent buildIntent(String locale, DictationContext context) {
         Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
         intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
-        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, inferPreferredLocale(context));
-        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, inferPreferredLocale(context));
+        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, locale);
+        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, locale);
         intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
-        intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3);
-
-        if (Build.VERSION.SDK_INT >= 33 && enableSwitch) {
-            intent.putExtra(RecognizerIntent.EXTRA_ENABLE_LANGUAGE_DETECTION, true);
-            intent.putStringArrayListExtra(
-                RecognizerIntent.EXTRA_LANGUAGE_DETECTION_ALLOWED_LANGUAGES, ALLOWED_LANGUAGES);
-            intent.putExtra(RecognizerIntent.EXTRA_ENABLE_LANGUAGE_SWITCH,
-                RecognizerIntent.LANGUAGE_SWITCH_QUICK_RESPONSE);
-            intent.putStringArrayListExtra(
-                RecognizerIntent.EXTRA_LANGUAGE_SWITCH_ALLOWED_LANGUAGES, ALLOWED_LANGUAGES);
-        }
+        intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5);
 
         if (Build.VERSION.SDK_INT >= 33) {
             ArrayList<String> biasing = buildBiasingStrings(context);
@@ -270,15 +269,12 @@ final class OnlineVoice {
         if (context == null || context.burmeseKeyboard) {
             return "my-MM";
         }
-        // Only default to en-US when user intentionally is on English keyboard without recent Burmese text.
-        boolean hasBurmeseBefore = false;
         for (int i = 0; i < context.rawBefore.length(); i++) {
             if (NaraSyllables.isBurmeseScript(context.rawBefore.charAt(i))) {
-                hasBurmeseBefore = true;
-                break;
+                return "my-MM";
             }
         }
-        return hasBurmeseBefore ? "my-MM" : "en-US";
+        return "en-US";
     }
 
     private static ArrayList<String> buildBiasingStrings(DictationContext context) {
@@ -343,7 +339,7 @@ final class OnlineVoice {
     }
 
     private static void streamPcm(ParcelFileDescriptor writeSide, short[] pcm, BooleanSupplier cancelled) {
-        byte[] chunk = new byte[3200]; // 100 ms chunks prevent blocking small pipe buffers on start
+        byte[] chunk = new byte[3200];
         try (OutputStream out = new ParcelFileDescriptor.AutoCloseOutputStream(writeSide)) {
             int offset = 0;
             while (offset < pcm.length && !cancelled.getAsBoolean()) {
@@ -371,7 +367,7 @@ final class OnlineVoice {
         }
     }
 
-    private static String firstMatch(Bundle bundle) {
+    private static String firstNonEmptyMatch(Bundle bundle) {
         if (bundle == null) {
             return null;
         }
@@ -379,8 +375,12 @@ final class OnlineVoice {
         if (matches == null || matches.isEmpty()) {
             return null;
         }
-        String first = matches.get(0);
-        return first != null && !first.trim().isEmpty() ? first.trim() : null;
+        for (String match : matches) {
+            if (match != null && !match.trim().isEmpty()) {
+                return match.trim();
+            }
+        }
+        return null;
     }
 
     private static void cleanupRecognizer(SpeechRecognizer recognizer, ParcelFileDescriptor readSide,
