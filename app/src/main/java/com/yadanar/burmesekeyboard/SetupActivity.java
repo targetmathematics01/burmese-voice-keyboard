@@ -23,6 +23,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class SetupActivity extends Activity {
     static final String REQUEST_MIC = "com.yadanar.burmesekeyboard.REQUEST_MIC";
@@ -30,6 +31,9 @@ public final class SetupActivity extends Activity {
 
     private boolean finishAfterMicGrant;
     private EditText practice;
+    private TextView rajChip;
+    private volatile boolean rajDownloading;
+    private final AtomicBoolean rajCancel = new AtomicBoolean(false);
 
     @Override
     protected void onCreate(Bundle state) {
@@ -86,6 +90,15 @@ public final class SetupActivity extends Activity {
         LinearLayout.LayoutParams pickerParams = new LinearLayout.LayoutParams(dp(32), dp(28));
         pickerParams.rightMargin = dp(6);
         header.addView(picker, pickerParams);
+
+        if (RajSpeech.isCpuSupported()) {
+            rajChip = Ui.label(this, "", 11, Ui.INK, true);
+            Ui.action(rajChip, Ui.CONTROL, 7, 0, this::onRajChipClicked);
+            LinearLayout.LayoutParams rajParams = new LinearLayout.LayoutParams(dp(64), dp(28));
+            rajParams.rightMargin = dp(6);
+            header.addView(rajChip, rajParams);
+            refreshRajChip();
+        }
 
         TextView licenses = Ui.label(this, getString(R.string.setup_licenses), 11, Ui.MUTED, true);
         Ui.action(licenses, Ui.CONTROL, 7, 0, this::showLicenses);
@@ -170,10 +183,89 @@ public final class SetupActivity extends Activity {
         }
     }
 
+    @Override
+    protected void onResume() {
+        super.onResume();
+        refreshRajChip();
+    }
+
+    @Override
+    protected void onDestroy() {
+        rajCancel.set(true);
+        super.onDestroy();
+    }
+
+    private void refreshRajChip() {
+        if (rajChip == null || rajDownloading) {
+            return;
+        }
+        boolean ready = RajAssets.findReadyDirectory(this) != null;
+        rajChip.setText(ready ? R.string.raj_ready : R.string.raj_get);
+        rajChip.setTextColor(ready ? Ui.DARK : Ui.INK);
+        rajChip.setBackground(Ui.shape(this, ready ? Ui.ACTIVE : Ui.CONTROL, 7, 0));
+    }
+
+    private void onRajChipClicked() {
+        if (rajDownloading) {
+            rajCancel.set(true);
+            rajDownloading = false;
+            refreshRajChip();
+            return;
+        }
+        if (RajAssets.findReadyDirectory(this) != null) {
+            refreshRajChip();
+            return;
+        }
+        new AlertDialog.Builder(this)
+            .setTitle(R.string.raj_prompt_title)
+            .setMessage(R.string.raj_prompt_body)
+            .setPositiveButton(R.string.raj_download_btn, (d, w) -> startRajDownload())
+            .setNegativeButton(android.R.string.cancel, null)
+            .show();
+    }
+
+    private void startRajDownload() {
+        rajCancel.set(false);
+        rajDownloading = true;
+        rajChip.setText("0%");
+        new Thread(() -> {
+            try {
+                RajAssets.downloadAndVerify(this, rajCancel::get, (done, total) -> {
+                    int pct = total > 0 ? (int) ((done * 100L) / total) : 0;
+                    runOnUiThread(() -> {
+                        if (rajChip != null && rajDownloading) {
+                            rajChip.setText(pct + "%");
+                        }
+                    });
+                });
+                runOnUiThread(() -> {
+                    rajDownloading = false;
+                    refreshRajChip();
+                });
+            } catch (IOException error) {
+                runOnUiThread(() -> {
+                    rajDownloading = false;
+                    refreshRajChip();
+                    if (!rajCancel.get()) {
+                        new AlertDialog.Builder(this)
+                            .setTitle(R.string.raj_failed)
+                            .setMessage(error.getMessage())
+                            .setPositiveButton(android.R.string.ok, null)
+                            .show();
+                    }
+                });
+            }
+        }, "RajModelDownload").start();
+    }
+
     private void showLicenses() {
         StringBuilder notices = new StringBuilder();
         notices.append("Burmese Voice Keyboard\n")
                .append("Developer: targetmathematics\n")
+               .append("License: MIT License\n\n")
+               .append("Raj-0.6B Speech Model (aungzaythant/Raj-0.6B, Qwen/Qwen3-ASR-0.6B)\n")
+               .append("License: Apache License 2.0\n\n")
+               .append("llama.cpp & libmtmd\n")
                .append("License: MIT License\n\n");
         for (String name : new String[]{
                 "nara/NOTICE", "nara/ATTRIBUTION.md", "nara/THIRD_PARTY.md", "nara/LICENSE",

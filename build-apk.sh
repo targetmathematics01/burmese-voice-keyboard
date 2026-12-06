@@ -52,6 +52,9 @@ with ZipFile(apk, "a") as archive, ZipFile(argv[1]) as runtime:
         for lib in ("libonnxruntime.so", "libonnxruntime4j_jni.so"):
             binary = runtime.read(f"jni/{abi}/{lib}")
             archive.writestr(f"lib/{abi}/{lib}", binary, compress_type=ZIP_STORED)
+    raj_so = Path("third-party/raj/arm64-v8a/librajruntime.so")
+    if raj_so.is_file():
+        archive.write(raj_so, "lib/arm64-v8a/librajruntime.so", compress_type=ZIP_STORED)
 PY
 
 if [[ ! -f build/signing.p12 ]]; then

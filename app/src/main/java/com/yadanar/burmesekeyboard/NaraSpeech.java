@@ -38,12 +38,15 @@ final class NaraSpeech implements AutoCloseable {
     private final OrtSession acoustic;
     private final ByteBuffer model;
     private final NaraDecoder decoder;
-    private final ContextualCorrector corrector;
+    private final VoicePolisher polisher;
 
     NaraSpeech(AssetManager assets) throws IOException, JSONException, OrtException {
-        EnglishLexicon lexicon = new EnglishLexicon(assets.open(ASSETS + "english_lexicon.txt"));
-        decoder = new NaraDecoder(readMetadata(assets), map(assets, "language.lm"), lexicon);
-        corrector = new ContextualCorrector(lexicon);
+        this(assets, new VoicePolisher(assets));
+    }
+
+    NaraSpeech(AssetManager assets, VoicePolisher polisher) throws IOException, JSONException, OrtException {
+        this.polisher = polisher;
+        decoder = new NaraDecoder(readMetadata(assets), map(assets, "language.lm"), polisher.lexicon);
         model = map(assets, "acoustic.onnx");
         environment = OrtEnvironment.getEnvironment();
         try (OrtSession.SessionOptions options = new OrtSession.SessionOptions()) {
@@ -85,8 +88,7 @@ final class NaraSpeech implements AutoCloseable {
     }
 
     String polishTranscript(String raw, DictationContext context) {
-        String normalized = cleanBurmese(Normalizer.normalize(raw == null ? "" : raw, Normalizer.Form.NFC));
-        return corrector.correct(normalized, context);
+        return polisher.polish(raw, context);
     }
 
     static String cleanBurmese(String raw) {

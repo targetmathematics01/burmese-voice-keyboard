@@ -16,6 +16,7 @@ import ai.onnxruntime.OrtSession;
 
 import org.json.JSONException;
 
+import java.io.File;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.concurrent.BlockingQueue;
@@ -36,6 +37,7 @@ final class OfflineVoice {
         private volatile boolean stopRequested;
         private volatile boolean cancelled;
         private OrtSession.RunOptions running;
+        private RajSpeech.CancelToken rajCancel;
 
         void stop() {
             stopRequested = true;
@@ -44,6 +46,9 @@ final class OfflineVoice {
         synchronized void cancel() {
             cancelled = true;
             stopRequested = true;
+            if (rajCancel != null) {
+                rajCancel.cancel();
+            }
             if (running != null) {
                 try {
                     running.setTerminate(true);
@@ -66,6 +71,20 @@ final class OfflineVoice {
                 running = null;
             }
         }
+
+        synchronized RajSpeech.CancelToken beginRajInference() {
+            if (!cancelled) {
+                rajCancel = new RajSpeech.CancelToken();
+            }
+            return rajCancel;
+        }
+
+        synchronized void endRajInference() {
+            if (rajCancel != null) {
+                rajCancel.close();
+                rajCancel = null;
+            }
+        }
     }
 
     private static final int RATE = 16_000;
@@ -83,16 +102,20 @@ final class OfflineVoice {
     private static final long IDLE_RELEASE_MS = 120_000L;
     private static final short[] END_MARKER = new short[0];
 
+    private final Context appContext;
     private final AssetManager assets;
     private final OnlineVoice online;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Runnable releaseIdleModel = () -> worker.execute(this::unloadModel);
+    private VoicePolisher polisher;
     private NaraSpeech model;
+    private RajSpeech raj;
 
     OfflineVoice(Context context) {
-        assets = context.getApplicationContext().getAssets();
-        online = new OnlineVoice(context);
+        this.appContext = context.getApplicationContext();
+        this.assets = this.appContext.getAssets();
+        this.online = new OnlineVoice(this.appContext);
     }
 
     void warmUp() {
@@ -101,7 +124,13 @@ final class OfflineVoice {
         if (!worker.isShutdown()) {
             worker.execute(() -> {
                 try {
-                    ensureModel();
+                    ensurePolisher();
+                    File rajDir = RajSpeech.isCpuSupported() ? RajAssets.findReadyDirectory(appContext) : null;
+                    if (rajDir != null) {
+                        ensureRaj(rajDir);
+                    } else {
+                        ensureModel();
+                    }
                 } catch (IOException | JSONException | OrtException | RuntimeException | LinkageError error) {
                     Log.w("BurmeseDictation", "Warm-up skipped", error);
                 }
@@ -159,9 +188,23 @@ final class OfflineVoice {
         worker.shutdown();
     }
 
+    private void ensurePolisher() throws IOException {
+        if (polisher == null) {
+            polisher = new VoicePolisher(assets);
+        }
+    }
+
     private void ensureModel() throws IOException, JSONException, OrtException {
+        ensurePolisher();
         if (model == null) {
-            model = new NaraSpeech(assets);
+            model = new NaraSpeech(assets, polisher);
+        }
+    }
+
+    private void ensureRaj(File dir) throws IOException {
+        ensurePolisher();
+        if (raj == null) {
+            raj = new RajSpeech(dir);
         }
     }
 
@@ -169,7 +212,7 @@ final class OfflineVoice {
                                     BlockingQueue<short[]> segments, boolean[] captureFailed,
                                     boolean[] hadAudioFrames, Listener listener)
             throws IOException, JSONException, OrtException {
-        ensureModel();
+        ensurePolisher();
         DictationContext rollingContext = initialContext != null ? initialContext : DictationContext.EMPTY;
         boolean producedAnyText = false;
         boolean sawAnySegment = false;
@@ -190,13 +233,33 @@ final class OfflineVoice {
                 post(session, listener::onProcessing);
             }
             String text = null;
-            if (online.isReadyToTry()) {
+            File rajDir = RajSpeech.isCpuSupported() ? RajAssets.findReadyDirectory(appContext) : null;
+            if (rajDir != null && !session.cancelled) {
+                try {
+                    ensureRaj(rajDir);
+                    RajSpeech.CancelToken token = session.beginRajInference();
+                    if (token != null) {
+                        try {
+                            String rawRaj = raj.transcribe(audio, token);
+                            if (hasRecognizedText(rawRaj) && !session.cancelled) {
+                                text = polisher.polish(rawRaj, rollingContext).trim();
+                            }
+                        } finally {
+                            session.endRajInference();
+                        }
+                    }
+                } catch (IOException | RuntimeException | LinkageError error) {
+                    Log.w("BurmeseDictation", "Raj inference fallback to Nara/Online", error);
+                }
+            }
+            if (!hasRecognizedText(text) && !session.cancelled && online.isReadyToTry()) {
                 String onlineRaw = online.transcribeSegment(audio, rollingContext, () -> session.cancelled);
                 if (onlineRaw != null && !session.cancelled) {
-                    text = model.polishTranscript(onlineRaw, rollingContext).trim();
+                    text = polisher.polish(onlineRaw, rollingContext).trim();
                 }
             }
             if (!hasRecognizedText(text) && !session.cancelled) {
+                ensureModel();
                 OrtSession.RunOptions options = session.beginInference();
                 if (options == null) {
                     return;
@@ -255,6 +318,15 @@ final class OfflineVoice {
     }
 
     private void unloadModel() {
+        if (raj != null) {
+            try {
+                raj.close();
+            } catch (RuntimeException error) {
+                Log.w("BurmeseDictation", "Could not release Raj speech session", error);
+            } finally {
+                raj = null;
+            }
+        }
         if (model != null) {
             try {
                 model.close();

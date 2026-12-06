@@ -24,4 +24,10 @@
     <string name="setup_offline">အင်တာနက်မလိုဘဲ ဖုန်းထဲမှာတင် မြန်မာလို အသံရိုက်နိုင်ပါသည်။</string>
     <string name="setup_licenses">လိုင်စင်</string>
     <string name="setup_licenses_title">အသုံးပြုထားသော ဆော့ဖ်ဝဲနှင့် လိုင်စင်များ</string>
+    <string name="raj_get">Raj Pro</string>
+    <string name="raj_ready">Raj ✓</string>
+    <string name="raj_prompt_title">Raj-0.6B Pro Voice (847 MB)</string>
+    <string name="raj_prompt_body">မြန်မာ + English ရောပြောခြင်းနှင့် နာမည်များ ပိုမှန်စေရန် Raj-0.6B (Qwen3-ASR) offline model (~847 MB) ကို Wi-Fi ဖြင့် ဒေါင်းလုဒ်ဆွဲထည့်မလား။</string>
+    <string name="raj_download_btn">ဒေါင်းလုဒ်ဆွဲမည်</string>
+    <string name="raj_failed">Raj-0.6B ဒေါင်းလုဒ် မအောင်မြင်ပါ</string>
 </resources>
