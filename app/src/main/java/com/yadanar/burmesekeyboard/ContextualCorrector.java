@@ -14,6 +14,10 @@ final class ContextualCorrector {
 
     private static final Pattern STATUS_ALIAS = Pattern.compile(
         "(?i)(?<![A-Za-z0-9_@./-])T[ \\t]+(chites|status)(?![A-Za-z0-9_@/-])");
+    private static final Pattern ISOLATED_STATES = Pattern.compile("^([Ss]tates)(?=[ \\t.!?။]*$)");
+    private static final Pattern VOICE_KEYBOARD_VARIANT = Pattern.compile(
+        "(?<![A-Za-z0-9_@./-])(?:ဘ[ \\t]*oys|b[ \\t]+oys|voys|vois|voise|voyce)"
+        + "[ \\t]+(?i:keyboard|key[ \\t]+bo(?:ard|od|d)?)(?![A-Za-z0-9_@/-])");
     private static final Pattern ENGLISH_WORD = Pattern.compile(
         "(?<![A-Za-z0-9_])[A-Za-z]+(?:['-][A-Za-z]+)*(?![A-Za-z0-9_])");
     private static final Pattern KEYBOARD_ALIAS = Pattern.compile("keyboo?d|keybo");
@@ -55,7 +59,14 @@ final class ContextualCorrector {
         }
         String before = context.rawBefore;
         String after = context.rawAfter;
-        String restored = statusPhrase(utterance, before, after);
+        String status = statusPhrase(utterance, before, after);
+        if (context.burmeseKeyboard && !adjacentEnglish(leftClause(before, "", 0), rightClause(after, "", 0))) {
+            // In Burmese dictation an isolated "states" is a known acoustic variant of the app term.
+            status = ISOLATED_STATES.matcher(status).replaceFirst("status");
+        }
+        String current = status;
+        String restored = replace(current, VOICE_KEYBOARD_VARIANT,
+            m -> isStructured(current, m.start(), m.end()) ? m.group() : "voice keyboard");
         String joined = replace(restored, SPLIT_KEYBOARD, m ->
             !isStructured(restored, m.start(), m.end())
                 && VOICE_PREFIX.matcher(leftClause(before, restored, m.start())).find()

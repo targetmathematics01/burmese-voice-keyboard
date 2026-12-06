@@ -222,7 +222,9 @@ public final class BurmeseKeyboardService extends InputMethodService
         message = 0;
         sessionCommittedSegment = false;
         voiceState = KeyboardView.Voice.LISTENING;
-        session = voice.start(readDictationContext(target), new OfflineVoice.Listener() {
+        DictationContext context = readDictationContext(target)
+            .withBurmeseKeyboard(language == KeyboardView.Layout.BURMESE);
+        session = voice.start(context, new OfflineVoice.Listener() {
             @Override
             public void onLevel(float level) {
                 if (keyboard != null && voiceState == KeyboardView.Voice.LISTENING) {

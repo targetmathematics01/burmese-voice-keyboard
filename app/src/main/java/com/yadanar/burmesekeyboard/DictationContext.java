@@ -15,12 +15,14 @@ final class DictationContext {
     final int[] after;
     final String rawBefore;
     final String rawAfter;
+    final boolean burmeseKeyboard;
 
     DictationContext(CharSequence before, CharSequence after) {
         this.rawBefore = trimSpan(before, CONTEXT_BEFORE_CHARS, true);
         this.rawAfter = trimSpan(after, CONTEXT_AFTER_CHARS, false);
         this.before = tokens(this.rawBefore, true);
         this.after = tokens(this.rawAfter, false);
+        this.burmeseKeyboard = false;
     }
 
     boolean isEmpty() {
@@ -35,18 +37,26 @@ final class DictationContext {
             tokens(text + " ", true),
             lastChunk ? after : new int[0],
             trimmedBefore,
-            lastChunk ? rawAfter : "");
+            lastChunk ? rawAfter : "",
+            burmeseKeyboard);
     }
 
     DictationContext firstChunk(boolean lastChunk) {
-        return lastChunk ? this : new DictationContext(before, new int[0], rawBefore, "");
+        return lastChunk ? this : new DictationContext(before, new int[0], rawBefore, "", burmeseKeyboard);
     }
 
-    private DictationContext(int[] before, int[] after, String rawBefore, String rawAfter) {
+    DictationContext withBurmeseKeyboard(boolean selected) {
+        return selected == burmeseKeyboard ? this
+            : new DictationContext(before, after, rawBefore, rawAfter, selected);
+    }
+
+    private DictationContext(int[] before, int[] after, String rawBefore, String rawAfter,
+                             boolean burmeseKeyboard) {
         this.before = before;
         this.after = after;
         this.rawBefore = rawBefore;
         this.rawAfter = rawAfter;
+        this.burmeseKeyboard = burmeseKeyboard;
     }
 
     private static String trimSpan(CharSequence seq, int maxChars, boolean tail) {
