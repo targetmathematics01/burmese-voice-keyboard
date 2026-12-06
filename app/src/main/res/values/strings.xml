@@ -32,4 +32,7 @@
     <string name="raj_failed">Raj-0.6B ဒေါင်းလုဒ် မအောင်မြင်ပါ</string>
     <string name="emoji_open">အီမိုဂျီ</string>
     <string name="emoji_search">အီမိုဂျီ ရှာရန်</string>
+    <string name="burmese_mode_switch">Unicode နှင့် ZawCode လက်ကွက် ပြောင်းရန်</string>
+    <string name="keyboard_status_unicode">Unicode · မြန်မာ</string>
+    <string name="keyboard_status_zawcode">ZawCode · ဇော်ကုဒ်</string>
 </resources>

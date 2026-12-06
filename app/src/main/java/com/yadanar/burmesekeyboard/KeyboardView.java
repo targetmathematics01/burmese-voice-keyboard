@@ -52,6 +52,7 @@ final class KeyboardView extends LinearLayout {
         void enter();
         void toggleShift();
         void toggleLanguage();
+        void toggleBurmeseMode();
         void toggleSymbols();
         void toggleEmoji();
         void startEmojiSearch();
@@ -64,17 +65,31 @@ final class KeyboardView extends LinearLayout {
         void cancelVoice();
     }
 
-    private static final String[] BURMESE = {
+    // Gboard / mboard 4-row Myanmar Unicode layout (all consonants + vowels including ီ).
+    private static final String[] BURMESE_UNICODE = {
+        "ဈ ဝ ဋ ုံ ော ဪ ရ ဂ ဟ ၏",
         "ဆ တ န မ အ ပ က င သ စ",
         "ေ ျ ိ ် ါ ့ ြ ု ူ း",
-        "ဖ ထ ခ လ ဘ ည ာ ယ ရ ဝ",
-        "ဟ ဂ ဒ ဇ ဗ ွ ှ ဲ"
+        "ဖ ထ ခ လ ဘ ည ာ ယ"
     };
-    private static final String[] BURMESE_SHIFT = {
-        "ဃ ဈ ဉ ဋ ဌ ဍ ဎ ဏ ဓ ဠ",
-        "ဣ ဤ ဥ ဦ ဧ ဩ ဪ ဿ ၌ ၍",
-        "၎ ၏ ္ င်္ ဲ ံ ွ ှ ၊ ။",
-        "“ ” ‘ ’ … — / :"
+    private static final String[] BURMESE_UNICODE_SHIFT = {
+        "၁ ၂ ၃ ၄ ၅ ၆ ၇ ၈ ၉ ၀",
+        "ဍ ဏ္ဍ ဣ ၎င်း ဤ ၌ ဥ ၍ ဿ ဏ",
+        "ဗ ှ ီ ္ ွ ံ ဲ ဒ ဓ င်္",
+        "ဇ ဌ ဃ ဠ ဎ ဉ ဦ ဧ"
+    };
+    // KeyMagic ZawCode 4-row layout (visual Zawgyi key positions producing canonical Unicode).
+    private static final String[] BURMESE_ZAWCODE = {
+        "၁ ၂ ၃ ၄ ၅ ၆ ၇ ၈ ၉ ၀",
+        "ဆ တ န မ အ ပ က င သ စ",
+        "ေ ျ ိ ် ါ ့ ြ ု ူ း",
+        "ဖ ထ ခ လ ဘ ည ာ ယ"
+    };
+    private static final String[] BURMESE_ZAWCODE_SHIFT = {
+        "ဍ ဏ္ဍ ဋ ၌ ဩ ဪ ရ ဂ ဝ ဟ",
+        "ဣ ဤ ဥ ဦ ဧ ဿ ၍ ၎င်း ဏ ၏",
+        "ဗ ှ ီ င်္ ွ ံ ဲ ဒ ဓ ါ်",
+        "ဇ ဌ ဃ ဠ ဎ ဉ ဈ ္"
     };
     private static final String[] ENGLISH = {
         "1 2 3 4 5 6 7 8 9 0",
@@ -231,15 +246,20 @@ final class KeyboardView extends LinearLayout {
         return super.onApplyWindowInsets(insets);
     }
 
-    void renderKeys(Layout layout, Layout language, boolean shift, String enterLabel) {
+    void renderKeys(Layout layout, Layout language, BurmeseComposer.Mode burmeseMode,
+                    boolean shift, String enterLabel) {
         emojiToggle.setBackground(Ui.shape(getContext(), Ui.CONTROL, 7, 0));
         emojiToggle.setTextColor(Ui.INK);
         keyRows.removeAllViews();
+        boolean isZawcode = burmeseMode == BurmeseComposer.Mode.ZAWCODE;
         String[] rows;
         switch (layout) {
             case ENGLISH: rows = ENGLISH; break;
             case SYMBOLS: rows = SYMBOLS; break;
-            default: rows = shift ? BURMESE_SHIFT : BURMESE;
+            default:
+                rows = isZawcode
+                    ? (shift ? BURMESE_ZAWCODE_SHIFT : BURMESE_ZAWCODE)
+                    : (shift ? BURMESE_UNICODE_SHIFT : BURMESE_UNICODE);
         }
 
         for (int i = 0; i < rows.length; i++) {
@@ -263,22 +283,37 @@ final class KeyboardView extends LinearLayout {
 
         LinearLayout bottom = row(bottomRowHeight);
         String symbols = layout == Layout.SYMBOLS ? (language == Layout.BURMESE ? "မြန်" : "ABC") : "123";
-        key(bottom, symbols, null, Ui.CONTROL, Ui.INK, 1.1f, AudioManager.FX_KEYPRESS_STANDARD,
-            actions::toggleSymbols);
-        String languageLabel = language == Layout.BURMESE ? "EN" : "မြန်";
-        key(bottom, languageLabel, getContext().getString(R.string.language_switch),
-            Ui.CONTROL, Ui.INK, 1.1f, AudioManager.FX_KEYPRESS_STANDARD, actions::toggleLanguage);
-        String punctuation = language == Layout.BURMESE ? "၊" : ",";
-        key(bottom, punctuation, null, Ui.SURFACE, Ui.INK, 0.85f, AudioManager.FX_KEYPRESS_STANDARD,
-            () -> actions.type(punctuation));
-        String space = language == Layout.BURMESE ? "မြန်မာ" : "English";
-        key(bottom, space, getContext().getString(R.string.space), Ui.SURFACE, Ui.MUTED, 3.7f,
-            AudioManager.FX_KEYPRESS_SPACEBAR, () -> actions.type(" "));
-        String stop = language == Layout.BURMESE ? "။" : ".";
-        key(bottom, stop, null, Ui.SURFACE, Ui.INK, 0.85f, AudioManager.FX_KEYPRESS_STANDARD,
-            () -> actions.type(stop));
-        key(bottom, "↵", enterLabel, Ui.ACTIVE, Ui.DARK, 1.2f, AudioManager.FX_KEYPRESS_RETURN,
-            actions::enter);
+        if (language == Layout.BURMESE) {
+            key(bottom, symbols, null, Ui.CONTROL, Ui.INK, 1.0f, AudioManager.FX_KEYPRESS_STANDARD,
+                actions::toggleSymbols);
+            key(bottom, "EN", getContext().getString(R.string.language_switch),
+                Ui.CONTROL, Ui.INK, 0.9f, AudioManager.FX_KEYPRESS_STANDARD, actions::toggleLanguage);
+            key(bottom, isZawcode ? "ZAW" : "UNI", getContext().getString(R.string.burmese_mode_switch),
+                isZawcode ? Ui.ACTIVE : Ui.CONTROL, isZawcode ? Ui.DARK : Ui.INK,
+                1.05f, AudioManager.FX_KEYPRESS_STANDARD, actions::toggleBurmeseMode);
+            key(bottom, "၊", null, Ui.SURFACE, Ui.INK, 0.75f, AudioManager.FX_KEYPRESS_STANDARD,
+                () -> actions.type("၊"));
+            key(bottom, isZawcode ? "ZawCode" : "Unicode", getContext().getString(R.string.space),
+                Ui.SURFACE, Ui.MUTED, 3.15f, AudioManager.FX_KEYPRESS_SPACEBAR,
+                () -> actions.type(" "));
+            key(bottom, "။", null, Ui.SURFACE, Ui.INK, 0.75f, AudioManager.FX_KEYPRESS_STANDARD,
+                () -> actions.type("။"));
+            key(bottom, "↵", enterLabel, Ui.ACTIVE, Ui.DARK, 1.2f, AudioManager.FX_KEYPRESS_RETURN,
+                actions::enter);
+        } else {
+            key(bottom, symbols, null, Ui.CONTROL, Ui.INK, 1.1f, AudioManager.FX_KEYPRESS_STANDARD,
+                actions::toggleSymbols);
+            key(bottom, "မြန်", getContext().getString(R.string.language_switch),
+                Ui.CONTROL, Ui.INK, 1.1f, AudioManager.FX_KEYPRESS_STANDARD, actions::toggleLanguage);
+            key(bottom, ",", null, Ui.SURFACE, Ui.INK, 0.85f, AudioManager.FX_KEYPRESS_STANDARD,
+                () -> actions.type(","));
+            key(bottom, "English", getContext().getString(R.string.space), Ui.SURFACE, Ui.MUTED, 3.7f,
+                AudioManager.FX_KEYPRESS_SPACEBAR, () -> actions.type(" "));
+            key(bottom, ".", null, Ui.SURFACE, Ui.INK, 0.85f, AudioManager.FX_KEYPRESS_STANDARD,
+                () -> actions.type("."));
+            key(bottom, "↵", enterLabel, Ui.ACTIVE, Ui.DARK, 1.2f, AudioManager.FX_KEYPRESS_RETURN,
+                actions::enter);
+        }
     }
 
     void renderEmoji(EmojiCatalog catalog, int selectedCat, Layout language) {

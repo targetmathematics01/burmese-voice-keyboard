@@ -28,6 +28,9 @@ public final class BurmeseKeyboardService extends InputMethodService
         message = 0;
         renderVoice();
     };
+    private static final String PREFS = "burmese_keyboard";
+    private static final String KEY_BURMESE_KEYMAP = "burmese_keymap";
+
     private KeyboardView keyboard;
     private OfflineVoice voice;
     private volatile EmojiCatalog emojiCatalog;
@@ -35,6 +38,7 @@ public final class BurmeseKeyboardService extends InputMethodService
     private KeyboardView.Voice voiceState = KeyboardView.Voice.IDLE;
     private KeyboardView.Layout language = KeyboardView.Layout.BURMESE;
     private KeyboardView.Layout normalLanguage = KeyboardView.Layout.BURMESE;
+    private BurmeseComposer.Mode burmeseMode = BurmeseComposer.Mode.UNICODE;
     private boolean symbols;
     private boolean shift;
     private boolean emojiMode;
@@ -50,6 +54,10 @@ public final class BurmeseKeyboardService extends InputMethodService
     @Override
     public void onCreate() {
         super.onCreate();
+        String savedKeymap = getSharedPreferences(PREFS, MODE_PRIVATE)
+            .getString(KEY_BURMESE_KEYMAP, "unicode");
+        burmeseMode = "zawcode".equals(savedKeymap)
+            ? BurmeseComposer.Mode.ZAWCODE : BurmeseComposer.Mode.UNICODE;
         voice = new OfflineVoice(this);
         new Thread(() -> {
             voice.getPolisher();
@@ -152,9 +160,20 @@ public final class BurmeseKeyboardService extends InputMethodService
         cancelVoice();
         if (emojiSearchMode) {
             if (!" ".equals(text) || emojiSearchQuery.length() > 0) {
-                emojiSearchQuery.append(text);
+                if (language == KeyboardView.Layout.BURMESE && !symbols && !" ".equals(text)) {
+                    BurmeseComposer.Edit edit = BurmeseComposer.applyTap(
+                        burmeseMode, emojiSearchQuery.toString(), text);
+                    if (edit.deleteChars > 0) {
+                        emojiSearchQuery.setLength(
+                            Math.max(0, emojiSearchQuery.length() - edit.deleteChars));
+                    }
+                    emojiSearchQuery.append(edit.commitText);
+                } else {
+                    emojiSearchQuery.append(text);
+                }
                 refreshSuggestions();
             }
+            clearOneShotShift(text);
             return;
         }
         InputConnection editor = getCurrentInputConnection();
@@ -162,12 +181,34 @@ public final class BurmeseKeyboardService extends InputMethodService
             return;
         }
         ignoreSelectionUntil = SystemClock.uptimeMillis() + 250;
-        editor.commitText(text, 1);
-        if (shift && language == KeyboardView.Layout.ENGLISH && !symbols && !text.equals(" ")) {
+        boolean composeBurmese = language == KeyboardView.Layout.BURMESE && !symbols
+            && !" ".equals(text) && !"၊".equals(text) && !"။".equals(text);
+        if (composeBurmese) {
+            CharSequence rawBefore = editor.getTextBeforeCursor(16, 0);
+            BurmeseComposer.Edit edit = BurmeseComposer.applyTap(
+                burmeseMode, rawBefore != null ? rawBefore.toString() : "", text);
+            if (edit.deleteChars > 0) {
+                editor.beginBatchEdit();
+                editor.deleteSurroundingText(edit.deleteChars, 0);
+                editor.commitText(edit.commitText, 1);
+                editor.endBatchEdit();
+            } else {
+                editor.commitText(edit.commitText, 1);
+            }
+        } else {
+            editor.commitText(text, 1);
+        }
+        clearOneShotShift(text);
+        refreshSuggestions();
+    }
+
+    private void clearOneShotShift(String text) {
+        boolean keepDigitShift = language == KeyboardView.Layout.BURMESE && !text.isEmpty()
+            && text.charAt(0) >= '\u1040' && text.charAt(0) <= '\u1049';
+        if (shift && !symbols && !" ".equals(text) && !keepDigitShift) {
             shift = false;
             renderKeys();
         }
-        refreshSuggestions();
     }
 
     @Override
@@ -192,12 +233,14 @@ public final class BurmeseKeyboardService extends InputMethodService
         CharSequence selected = editor.getSelectedText(0);
         if (selected != null && selected.length() != 0) {
             editor.commitText("", 1);
-        } else if (!editor.deleteSurroundingTextInCodePoints(1, 0)) {
-            CharSequence before = editor.getTextBeforeCursor(2, 0);
-            int length = before == null ? 0 : before.length();
-            int units = length > 1 && Character.isSurrogatePair(
-                before.charAt(length - 2), before.charAt(length - 1)) ? 2 : 1;
-            editor.deleteSurroundingText(units, 0);
+        } else {
+            CharSequence before = editor.getTextBeforeCursor(4, 0);
+            int units = BurmeseComposer.backspaceUnitCount(before != null ? before.toString() : "");
+            if (units > 1) {
+                editor.deleteSurroundingText(units, 0);
+            } else if (!editor.deleteSurroundingTextInCodePoints(1, 0)) {
+                editor.deleteSurroundingText(1, 0);
+            }
         }
         refreshSuggestions();
     }
@@ -234,6 +277,26 @@ public final class BurmeseKeyboardService extends InputMethodService
             ? KeyboardView.Layout.ENGLISH : KeyboardView.Layout.BURMESE;
         if (!password) {
             normalLanguage = language;
+        }
+        shift = false;
+        symbols = false;
+        emojiMode = false;
+        renderKeys();
+        renderVoice();
+        refreshSuggestions();
+    }
+
+    @Override
+    public void toggleBurmeseMode() {
+        burmeseMode = burmeseMode == BurmeseComposer.Mode.UNICODE
+            ? BurmeseComposer.Mode.ZAWCODE : BurmeseComposer.Mode.UNICODE;
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+            .putString(KEY_BURMESE_KEYMAP,
+                burmeseMode == BurmeseComposer.Mode.ZAWCODE ? "zawcode" : "unicode")
+            .apply();
+        language = KeyboardView.Layout.BURMESE;
+        if (!password) {
+            normalLanguage = KeyboardView.Layout.BURMESE;
         }
         shift = false;
         symbols = false;
@@ -506,7 +569,7 @@ public final class BurmeseKeyboardService extends InputMethodService
             return;
         }
         keyboard.renderKeys(symbols ? KeyboardView.Layout.SYMBOLS : language,
-                            language, shift, editorActionLabel());
+                            language, burmeseMode, shift, editorActionLabel());
     }
 
     private void refreshSuggestions() {
@@ -594,7 +657,9 @@ public final class BurmeseKeyboardService extends InputMethodService
                 label = message != 0 ? message
                     : password ? R.string.voice_password
                     : language == KeyboardView.Layout.BURMESE
-                        ? R.string.keyboard_status : R.string.english_status;
+                        ? (burmeseMode == BurmeseComposer.Mode.ZAWCODE
+                            ? R.string.keyboard_status_zawcode : R.string.keyboard_status_unicode)
+                        : R.string.english_status;
         }
         keyboard.showVoice(voiceState, label, !password);
     }
