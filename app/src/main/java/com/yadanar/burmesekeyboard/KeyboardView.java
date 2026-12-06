@@ -141,15 +141,15 @@ final class KeyboardView extends LinearLayout {
 
         boolean landscape = getResources().getConfiguration().orientation
             == Configuration.ORIENTATION_LANDSCAPE;
-        rowHeight = landscape ? 30 : 38;
-        bottomRowHeight = landscape ? 29 : 36;
+        rowHeight = landscape ? 36 : 50;
+        bottomRowHeight = landscape ? 34 : 45;
         setOrientation(VERTICAL);
-        setPadding(dp(3), dp(2), dp(3), dp(2));
+        setPadding(dp(2), dp(3), dp(2), dp(3));
         setBackgroundColor(Ui.PAPER);
 
         LinearLayout toolbar = new LinearLayout(context);
         toolbar.setGravity(Gravity.CENTER_VERTICAL);
-        addView(toolbar, new LayoutParams(LayoutParams.MATCH_PARENT, dp(landscape ? 28 : 34)));
+        addView(toolbar, new LayoutParams(LayoutParams.MATCH_PARENT, dp(landscape ? 30 : 38)));
 
         TextView globe = Ui.label(context, "⌨", 16, Ui.INK, false);
         globe.setContentDescription(context.getString(R.string.keyboard_picker));
@@ -267,7 +267,7 @@ final class KeyboardView extends LinearLayout {
             boolean last = i == rows.length - 1;
             if (last && layout != Layout.SYMBOLS) {
                 key(row, "⇧", getContext().getString(R.string.shift), shift ? Ui.ACTIVE : Ui.CONTROL,
-                    shift ? Ui.DARK : Ui.INK, 1.05f, AudioManager.FX_KEYPRESS_STANDARD,
+                    shift ? Ui.DARK : Ui.INK, 1.15f, AudioManager.FX_KEYPRESS_STANDARD,
                     actions::toggleShift);
             }
             for (String value : rows[i].split(" ")) {
@@ -277,7 +277,7 @@ final class KeyboardView extends LinearLayout {
                     () -> actions.type(text));
             }
             if (last) {
-                backspaceKey(row, 1.05f);
+                backspaceKey(row, 1.15f);
             }
         }
 
@@ -499,9 +499,10 @@ final class KeyboardView extends LinearLayout {
 
     private TextView createKeyView(LinearLayout row, String text, String description,
                                    int fill, int foreground, float weight) {
-        float size = text.length() > 2 ? 12.5f : 16.5f;
+        boolean asciiWord = text.length() > 1 && text.codePointAt(0) < 128;
+        float size = (asciiWord || text.length() > 2) ? 13.5f : 19f;
         if (isMyanmarMark(text.substring(text.startsWith("◌") ? 1 : 0))) {
-            size = 15f;
+            size = 17f;
         }
         TextView key = Ui.label(getContext(), text, Math.round(size), foreground, false);
         key.setTextSize(size);
@@ -513,7 +514,7 @@ final class KeyboardView extends LinearLayout {
         key.setGravity(Gravity.CENTER);
         key.setBackground(new RippleDrawable(
             ColorStateList.valueOf(fill == Ui.ACTIVE ? 0x22000000 : 0x2AFFFFFF),
-            Ui.shape(getContext(), fill, 6, fill == Ui.SURFACE ? Ui.EDGE : 0), null));
+            Ui.shape(getContext(), fill, 7, fill == Ui.SURFACE ? Ui.EDGE : 0), null));
         key.setFocusable(true);
         key.setAccessibilityDelegate(new View.AccessibilityDelegate() {
             @Override
@@ -523,8 +524,8 @@ final class KeyboardView extends LinearLayout {
             }
         });
         LayoutParams params = new LayoutParams(0, LayoutParams.MATCH_PARENT, weight);
-        int hMargin = Math.max(1, Math.round(1.4f * getResources().getDisplayMetrics().density));
-        int vMargin = Math.max(1, Math.round(1.3f * getResources().getDisplayMetrics().density));
+        int hMargin = Math.max(1, Math.round(1.5f * getResources().getDisplayMetrics().density));
+        int vMargin = Math.max(2, Math.round(2.0f * getResources().getDisplayMetrics().density));
         params.setMargins(hMargin, vMargin, hMargin, vMargin);
         row.addView(key, params);
         return key;
