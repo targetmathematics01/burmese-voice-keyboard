@@ -32,6 +32,7 @@ public final class SetupActivity extends Activity {
     private boolean finishAfterMicGrant;
     private EditText practice;
     private TextView rajChip;
+    private TextView aiChip;
     private volatile boolean rajDownloading;
     private final AtomicBoolean rajCancel = new AtomicBoolean(false);
 
@@ -99,6 +100,13 @@ public final class SetupActivity extends Activity {
             header.addView(rajChip, rajParams);
             refreshRajChip();
         }
+
+        aiChip = Ui.label(this, "", 11, Ui.INK, true);
+        Ui.action(aiChip, Ui.CONTROL, 7, 0, this::onAiChipClicked);
+        LinearLayout.LayoutParams aiParams = new LinearLayout.LayoutParams(dp(48), dp(28));
+        aiParams.rightMargin = dp(6);
+        header.addView(aiChip, aiParams);
+        refreshAiChip();
 
         TextView licenses = Ui.label(this, getString(R.string.setup_licenses), 11, Ui.MUTED, true);
         Ui.action(licenses, Ui.CONTROL, 7, 0, this::showLicenses);
@@ -256,6 +264,91 @@ public final class SetupActivity extends Activity {
                 });
             }
         }, "RajModelDownload").start();
+    }
+
+    private void refreshAiChip() {
+        if (aiChip == null) {
+            return;
+        }
+        android.content.SharedPreferences prefs =
+            getSharedPreferences(GeminiCorrector.PREFS, MODE_PRIVATE);
+        boolean ready = !prefs.getString(GeminiCorrector.PREF_KEY, "").isEmpty()
+            && !prefs.getString(GeminiCorrector.PREF_MODEL, "").isEmpty();
+        aiChip.setText(ready ? "AI ✓" : "AI +");
+        aiChip.setTextColor(ready ? Ui.DARK : Ui.INK);
+        aiChip.setBackground(Ui.shape(this, ready ? Ui.ACTIVE : Ui.CONTROL, 7, 0));
+    }
+
+    private void onAiChipClicked() {
+        android.content.SharedPreferences prefs =
+            getSharedPreferences(GeminiCorrector.PREFS, MODE_PRIVATE);
+        boolean hasKey = !prefs.getString(GeminiCorrector.PREF_KEY, "").isEmpty();
+        EditText input = new EditText(this);
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        input.setHint(hasKey ? R.string.ai_key_saved_hint : R.string.ai_key_hint);
+        input.setSingleLine(true);
+        LinearLayout box = new LinearLayout(this);
+        box.setPadding(dp(20), dp(4), dp(20), 0);
+        box.addView(input, new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        AlertDialog.Builder dialog = new AlertDialog.Builder(this)
+            .setTitle(R.string.ai_title)
+            .setMessage(R.string.ai_body)
+            .setView(box)
+            .setPositiveButton(R.string.ai_save_test, (d, w) -> {
+                String typed = input.getText().toString().trim();
+                String key = typed.isEmpty() ? prefs.getString(GeminiCorrector.PREF_KEY, "") : typed;
+                testAndSaveKey(key);
+            })
+            .setNegativeButton(android.R.string.cancel, null);
+        if (hasKey) {
+            dialog.setNeutralButton(R.string.ai_remove, (d, w) -> {
+                prefs.edit()
+                    .remove(GeminiCorrector.PREF_KEY)
+                    .remove(GeminiCorrector.PREF_MODEL)
+                    .remove(GeminiCorrector.PREF_FALLBACK_MODEL)
+                    .remove(GeminiCorrector.PREF_AUDIO_UPGRADED)
+                    .apply();
+                refreshAiChip();
+            });
+        }
+        dialog.show();
+    }
+
+    private void testAndSaveKey(String rawKey) {
+        String key = GeminiCorrector.sanitizeKey(rawKey);
+        if (key.isEmpty()) {
+            return;
+        }
+        aiChip.setText("…");
+        new Thread(() -> {
+            GeminiCorrector.TestResult result = GeminiCorrector.test(key);
+            runOnUiThread(() -> {
+                android.content.SharedPreferences.Editor edit =
+                    getSharedPreferences(GeminiCorrector.PREFS, MODE_PRIVATE).edit();
+                if (result.ok) {
+                    edit.putString(GeminiCorrector.PREF_KEY, key)
+                        .putString(GeminiCorrector.PREF_MODEL, result.model)
+                        .putBoolean(GeminiCorrector.PREF_AUDIO_UPGRADED, true);
+                    if (result.fallbackModel != null) {
+                        edit.putString(GeminiCorrector.PREF_FALLBACK_MODEL, result.fallbackModel);
+                    } else {
+                        edit.remove(GeminiCorrector.PREF_FALLBACK_MODEL);
+                    }
+                    edit.apply();
+                }
+                // A failing key is never saved; a previously working key is left untouched.
+                refreshAiChip();
+                if (isFinishing() || isDestroyed()) {
+                    return;
+                }
+                new AlertDialog.Builder(this)
+                    .setTitle(result.ok ? R.string.ai_ok : R.string.ai_failed)
+                    .setMessage(result.message)
+                    .setPositiveButton(android.R.string.ok, null)
+                    .show();
+            });
+        }, "GeminiKeyTest").start();
     }
 
     private void showLicenses() {

@@ -28,16 +28,20 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 
 /**
- * Zero-API-key, zero-toggle hybrid recognizer that streams captured PCM audio to Android's
- * built-in SpeechRecognizer (auto-routing between Burmese and English without any toggle)
- * and yields immediately back to offline Raj-0.6B / Nara SAR on any network or empty response.
+ * Zero-API-key, zero-toggle hybrid recognizer that streams live microphone PCM audio in real time
+ * to Android's built-in SpeechRecognizer (matching Gboard's 1.0x streaming cadence so utterances
+ * are never truncated) and yields back to offline Raj-0.6B / Nara SAR on any error or incomplete
+ * response.
  */
 final class OnlineVoice {
     private static final String TAG = "BurmeseDictation";
@@ -48,15 +52,718 @@ final class OnlineVoice {
     private static final String EXTRA_LEGACY_UNSTABLE_TEXT =
         "com.google.android.voicesearch.UNSTABLE_TEXT";
     private static final int SAMPLE_RATE = 16_000;
-    private static final int PIPE_TIMEOUT_MS = 4_500;
+    private static final int LIVE_FRAME_BYTES = (SAMPLE_RATE / 50) * 2; // 20 ms = 640 bytes
+    private static final int LIVE_AWAIT_TIMEOUT_MS = 6_000;
+    private static final int PIPE_TIMEOUT_MS = 5_200;
     private static final int LEADING_SILENCE_SAMPLES = SAMPLE_RATE * 4 / 25; // 160 ms lead-in pad
-    private static final int TRAILING_SILENCE_SAMPLES = SAMPLE_RATE * 2 / 5; // 400 ms EOS pad
-    private static final int CHUNK_PACE_MS = 18; // ~5.5x realtime pacing for 100 ms chunks
+    private static final int TRAILING_SILENCE_SAMPLES = SAMPLE_RATE / 2; // 500 ms EOS pad
+    private static final int CHUNK_PACE_MS = 85; // near-1.0x realtime pacing for 100 ms chunks
+    private static final byte[] EOF_PACKET = new byte[0];
+
+    static final class RecognitionOutcome {
+        final String text;
+        final boolean incomplete;
+        final boolean networkFailure;
+        final String partial;
+        final List<String> alternatives;
+
+        RecognitionOutcome(String text, boolean incomplete, boolean networkFailure, String partial,
+                           List<String> alternatives) {
+            this.text = text;
+            this.incomplete = incomplete;
+            this.networkFailure = networkFailure;
+            this.partial = partial;
+            this.alternatives = alternatives != null ? alternatives : Collections.emptyList();
+        }
+    }
+
+    interface PartialCallback {
+        /** Called on the main thread with the best live text so far (finalized segments + partial). */
+        void onPartial(String text);
+    }
+
+    final class LiveSession {
+        private final String locale;
+        private final DictationContext context;
+        private final PartialCallback partialCallback;
+        private final ParcelFileDescriptor readSide;
+        private final ParcelFileDescriptor writeSide;
+        private final CountDownLatch prevRelease;
+        private final CountDownLatch releaseLatch;
+        private final BlockingQueue<byte[]> queue = new LinkedBlockingQueue<>(750);
+        private final CountDownLatch readyForAudio = new CountDownLatch(1);
+        private final CountDownLatch done = new CountDownLatch(1);
+        private final AtomicBoolean inputClosed = new AtomicBoolean(false);
+        private final AtomicBoolean cancelled = new AtomicBoolean(false);
+        private final AtomicBoolean finished = new AtomicBoolean(false);
+        private final AtomicBoolean incomplete = new AtomicBoolean(false);
+        private final AtomicBoolean networkFailure = new AtomicBoolean(false);
+        private final AtomicInteger tailSilenceFrames = new AtomicInteger(12);
+        private final AtomicReference<String> bestResult = new AtomicReference<>(null);
+        private final AtomicReference<String> partialResult = new AtomicReference<>(null);
+        private final List<String> segmentTexts = Collections.synchronizedList(new ArrayList<>());
+        private final List<String> firstSegmentHyps = Collections.synchronizedList(new ArrayList<>());
+        private final AtomicReference<SpeechRecognizer> activeRef = new AtomicReference<>(null);
+
+        LiveSession(String locale, DictationContext context,
+                    ParcelFileDescriptor readSide, ParcelFileDescriptor writeSide,
+                    CountDownLatch prevRelease, CountDownLatch releaseLatch,
+                    PartialCallback partialCallback) {
+            this.locale = locale;
+            this.context = context;
+            this.partialCallback = partialCallback;
+            this.readSide = readSide;
+            this.writeSide = writeSide;
+            this.prevRelease = prevRelease;
+            this.releaseLatch = releaseLatch;
+        }
+
+        void start() {
+            Thread writer = new Thread(this::runPipeLoop, "OnlineVoiceLivePipe");
+            writer.start();
+        }
+
+        void writeFrame(short[] pcmFrame, int sampleCount) {
+            if (pcmFrame == null || sampleCount <= 0 || inputClosed.get() || cancelled.get()) {
+                return;
+            }
+            int n = Math.min(sampleCount, pcmFrame.length);
+            byte[] bytes = new byte[n * 2];
+            for (int i = 0; i < n; i++) {
+                short s = pcmFrame[i];
+                bytes[i * 2] = (byte) (s & 0xff);
+                bytes[i * 2 + 1] = (byte) ((s >>> 8) & 0xff);
+            }
+            if (!queue.offer(bytes)) {
+                queue.poll();
+                queue.offer(bytes);
+            }
+        }
+
+        void finishInput(int extraSilenceFrames) {
+            tailSilenceFrames.set(Math.max(8, extraSilenceFrames));
+            if (inputClosed.compareAndSet(false, true)) {
+                while (!queue.offer(EOF_PACKET)) {
+                    queue.poll();
+                }
+            }
+        }
+
+        void cancel() {
+            if (cancelled.compareAndSet(false, true)) {
+                inputClosed.set(true);
+                readyForAudio.countDown();
+                queue.clear();
+                queue.offer(EOF_PACKET);
+                closeQuietly(writeSide);
+                main.post(() -> finishSession());
+            }
+        }
+
+        RecognitionOutcome awaitResult(BooleanSupplier externalCancel) {
+            finishInput(tailSilenceFrames.get());
+            try {
+                long deadline = System.currentTimeMillis() + LIVE_AWAIT_TIMEOUT_MS;
+                while (System.currentTimeMillis() < deadline) {
+                    if (cancelled.get() || (externalCancel != null && externalCancel.getAsBoolean())) {
+                        cancel();
+                        return null;
+                    }
+                    if (done.await(80, TimeUnit.MILLISECONDS)) {
+                        break;
+                    }
+                }
+                if (done.getCount() > 0) {
+                    Log.w(TAG, "OnlineVoice[" + locale + "] live session timed out");
+                    incomplete.set(true);
+                    String segmented = joinSegments(segmentTexts);
+                    if (bestResult.get() == null && !segmented.isEmpty()) {
+                        bestResult.set(segmented);
+                    }
+                    main.post(this::finishSession);
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                cancel();
+                return null;
+            } finally {
+                readyForAudio.countDown();
+                closeQuietly(writeSide);
+            }
+            if (cancelled.get()) {
+                return null;
+            }
+            String out = bestResult.get();
+            String clean = out != null && !out.trim().isEmpty() ? out.trim() : null;
+            String partial = partialResult.get();
+            String cleanPartial = partial != null && !partial.trim().isEmpty() ? partial.trim() : null;
+            return new RecognitionOutcome(clean, incomplete.get(), networkFailure.get(), cleanPartial,
+                segmentTexts.size() == 1 ? new ArrayList<>(firstSegmentHyps) : null);
+        }
+
+        private void finishSession() {
+            if (finished.compareAndSet(false, true)) {
+                try {
+                    cleanupRecognizer(activeRef.get(), readSide, activeRef);
+                } finally {
+                    releaseLatch.countDown();
+                    done.countDown();
+                }
+            } else {
+                releaseLatch.countDown();
+                done.countDown();
+            }
+        }
+
+        private void publishPartial() {
+            if (partialCallback == null || cancelled.get() || finished.get()) {
+                return;
+            }
+            String segmented = joinSegments(segmentTexts);
+            String partial = partialResult.get();
+            String shown = segmented;
+            if (partial != null && !partial.trim().isEmpty()) {
+                shown = shown.isEmpty() ? partial.trim() : shown + " " + partial.trim();
+            }
+            if (!shown.isEmpty()) {
+                try {
+                    partialCallback.onPartial(shown);
+                } catch (RuntimeException ignored) {}
+            }
+        }
+
+        private void runPipeLoop() {
+            if (prevRelease != null) {
+                try {
+                    // Let the previous recognizer fully release so Google never reports BUSY;
+                    // mic frames keep queueing meanwhile and are caught up afterwards.
+                    prevRelease.await(1_500, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    cancel();
+                    return;
+                }
+            }
+            main.post(this::startRecognizerOnMain);
+
+            byte[] zeroFrame = new byte[LIVE_FRAME_BYTES];
+            try (OutputStream out = new ParcelFileDescriptor.AutoCloseOutputStream(writeSide)) {
+                for (int i = 0; i < 6 && !cancelled.get(); i++) {
+                    out.write(zeroFrame);
+                }
+                out.flush();
+
+                try {
+                    readyForAudio.await(180, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+
+                long clockStartMs = System.currentTimeMillis();
+                long bytesStreamed = 0L;
+
+                while (!cancelled.get()) {
+                    byte[] pkt;
+                    try {
+                        pkt = queue.poll(100, TimeUnit.MILLISECONDS);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                    if (pkt == null) {
+                        if (done.getCount() == 0) {
+                            break;
+                        }
+                        continue;
+                    }
+                    if (pkt == EOF_PACKET) {
+                        break;
+                    }
+                    out.write(pkt);
+                    out.flush();
+                    bytesStreamed += pkt.length;
+                    if (queue.size() > 3 && !cancelled.get()) {
+                        sleepQuietly(6);
+                    }
+                }
+
+                if (!cancelled.get()) {
+                    int tailFrames = tailSilenceFrames.get();
+                    for (int i = 0; i < tailFrames && !cancelled.get() && done.getCount() > 0; i++) {
+                        out.write(zeroFrame);
+                        out.flush();
+                        bytesStreamed += zeroFrame.length;
+                        if (i + 1 < tailFrames) {
+                            sleepQuietly(20);
+                        }
+                    }
+                    long audioDurationMs = (bytesStreamed * 1000L) / (SAMPLE_RATE * 2L);
+                    long elapsedMs = Math.max(0L, System.currentTimeMillis() - clockStartMs);
+                    long drainWaitMs = Math.min(900L, Math.max(260L, (audioDurationMs - elapsedMs) + 240L));
+                    try {
+                        done.await(drainWaitMs, TimeUnit.MILLISECONDS);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            } catch (IOException ignored) {
+                // Expected if recognizer closes readSide early.
+            }
+        }
+
+        private void startRecognizerOnMain() {
+            if (cancelled.get()) {
+                readyForAudio.countDown();
+                finishSession();
+                return;
+            }
+            SpeechRecognizer recognizer = createRecognizer();
+            if (recognizer == null) {
+                networkFailure.set(true);
+                readyForAudio.countDown();
+                finishSession();
+                return;
+            }
+            activeRef.set(recognizer);
+            recognizer.setRecognitionListener(new RecognitionListener() {
+                @Override
+                public void onReadyForSpeech(Bundle params) {
+                    readyForAudio.countDown();
+                }
+
+                @Override public void onBeginningOfSpeech() {}
+                @Override public void onRmsChanged(float rmsdB) {}
+                @Override public void onBufferReceived(byte[] buffer) {}
+                @Override public void onEndOfSpeech() {}
+                @Override public void onEvent(int eventType, Bundle params) {}
+
+                @Override
+                public void onPartialResults(Bundle partialResults) {
+                    String text = extractPartialText(partialResults);
+                    if (text != null && !text.isEmpty()) {
+                        String prev = partialResult.get();
+                        if ("my-MM".equals(locale) && containsBurmeseScript(prev)
+                                && !containsBurmeseScript(text)) {
+                            return;
+                        }
+                        partialResult.set(text);
+                        publishPartial();
+                    }
+                }
+
+                @Override
+                public void onSegmentResults(Bundle segmentResults) {
+                    List<String> hyps = extractHypotheses(segmentResults);
+                    String chosen = chooseBestHypothesis(locale, hyps);
+                    Log.i(TAG, "OnlineVoice[" + locale + "] liveSegment keys=" + keysOf(segmentResults)
+                        + " hyps=" + hyps + " chosen=" + chosen);
+                    if (chosen != null && !chosen.isEmpty()) {
+                        if (segmentTexts.isEmpty()) {
+                            firstSegmentHyps.addAll(hyps);
+                        }
+                        segmentTexts.add(chosen);
+                        partialResult.set(null);
+                        publishPartial();
+                    }
+                }
+
+                @Override
+                public void onEndOfSegmentedSession() {
+                    String segmented = joinSegments(segmentTexts);
+                    String chosen = !segmented.isEmpty() ? segmented : partialResult.get();
+                    Log.i(TAG, "OnlineVoice[" + locale + "] liveEndSegmented segments=" + segmentTexts
+                        + " partial=" + partialResult.get() + " chosen=" + chosen);
+                    if (chosen != null && !chosen.trim().isEmpty()) {
+                        bestResult.compareAndSet(null, chosen.trim());
+                    }
+                    finishSession();
+                }
+
+                @Override
+                public void onResults(Bundle results) {
+                    List<String> hyps = extractHypotheses(results);
+                    String direct = chooseBestHypothesis(locale, hyps);
+                    String segmented = joinSegments(segmentTexts);
+                    String chosen = mergeSegmentAndDirect(locale, segmented, direct, partialResult.get());
+                    Log.i(TAG, "OnlineVoice[" + locale + "] liveResults keys=" + keysOf(results)
+                        + " hyps=" + hyps + " segments=" + segmentTexts
+                        + " partial=" + partialResult.get() + " chosen=" + chosen);
+                    if (chosen != null && !chosen.isEmpty()) {
+                        bestResult.set(chosen);
+                    }
+                    finishSession();
+                }
+
+                @Override
+                public void onError(int error) {
+                    readyForAudio.countDown();
+                    String segmented = joinSegments(segmentTexts);
+                    Log.w(TAG, "OnlineVoice[" + locale + "] liveError=" + error
+                        + " segments=" + segmentTexts
+                        + " partial=" + partialResult.get());
+                    if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                        pipeSupported = false;
+                    }
+                    if (error == SpeechRecognizer.ERROR_NETWORK
+                            || error == SpeechRecognizer.ERROR_NETWORK_TIMEOUT
+                            || error == SpeechRecognizer.ERROR_SERVER
+                            || error == SpeechRecognizer.ERROR_SERVER_DISCONNECTED
+                            || error == SpeechRecognizer.ERROR_AUDIO
+                            || error == SpeechRecognizer.ERROR_CLIENT
+                            || error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                        networkFailure.set(true);
+                    }
+                    // Never promote unfinalized partial text on error=7 / error=6 as complete output;
+                    // flag incomplete=true so full PCM routes cleanly to Raj-0.6B when installed.
+                    incomplete.set(true);
+                    if (bestResult.get() == null && !segmented.isEmpty()) {
+                        bestResult.set(segmented);
+                    }
+                    finishSession();
+                }
+            });
+
+            try {
+                Intent intent = buildIntent(locale, context);
+                intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, readSide);
+                intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, SAMPLE_RATE);
+                intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1);
+                intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT);
+                if (Build.VERSION.SDK_INT >= 33) {
+                    intent.putExtra(
+                        RecognizerIntent.EXTRA_SEGMENTED_SESSION, RecognizerIntent.EXTRA_AUDIO_SOURCE);
+                }
+                recognizer.startListening(intent);
+            } catch (RuntimeException error) {
+                readyForAudio.countDown();
+                Log.w(TAG, "OnlineVoice live startListening failed", error);
+                networkFailure.set(true);
+                incomplete.set(true);
+                finishSession();
+            }
+        }
+    }
+
+    enum DirectError { NONE, EMPTY, NO_TEXT, FAILED }
+
+    interface DirectListener {
+        void onLevel(float level);
+        void onPartial(String text);
+        void onSegment(String text);
+        void onFinished(boolean producedText);
+        void onError(DirectError error);
+    }
+
+    /**
+     * Direct-microphone SpeechRecognizer session (Gboard-style: zero AudioRecord, zero pipe,
+     * native AGC/noise-suppression, live partials, continuous segmented results, and API 34
+     * Burmese+English language detection with automatic safe fallback).
+     */
+    final class DirectMicSession {
+        private final DictationContext context;
+        private final DirectListener listener;
+        private final String primaryLocale;
+        private final String secondaryLocale;
+        private final AtomicBoolean stopRequested = new AtomicBoolean(false);
+        private final AtomicBoolean cancelled = new AtomicBoolean(false);
+        private final AtomicBoolean finished = new AtomicBoolean(false);
+        private final AtomicReference<SpeechRecognizer> activeRef = new AtomicReference<>(null);
+        private final CountDownLatch releaseLatch;
+        private boolean producedAnyText;
+        private boolean heardSpeech;
+        private String lastPartial;
+        private int retryCount;
+        private Runnable stopTimeoutTask;
+
+        DirectMicSession(DictationContext context, DirectListener listener, CountDownLatch releaseLatch) {
+            this.context = context != null ? context : DictationContext.EMPTY;
+            this.listener = listener;
+            boolean burmese = this.context.burmeseKeyboard;
+            this.primaryLocale = burmese ? "my-MM" : "en-US";
+            this.secondaryLocale = burmese ? "en-US" : "my-MM";
+            this.releaseLatch = releaseLatch;
+        }
+
+        void start() {
+            main.post(this::startRecognizerOnMain);
+        }
+
+        void stop() {
+            if (stopRequested.compareAndSet(false, true)) {
+                main.post(() -> {
+                    if (cancelled.get() || finished.get()) {
+                        return;
+                    }
+                    SpeechRecognizer r = activeRef.get();
+                    if (r != null) {
+                        try {
+                            r.stopListening();
+                        } catch (RuntimeException ignored) {}
+                    }
+                    stopTimeoutTask = () -> {
+                        if (!cancelled.get() && !finished.get()) {
+                            Log.w(TAG, "OnlineVoice directMic stop timeout");
+                            if (lastPartial != null && !lastPartial.trim().isEmpty()) {
+                                String fallback = lastPartial.trim();
+                                lastPartial = null;
+                                producedAnyText = true;
+                                listener.onSegment(fallback);
+                            }
+                            finishDirect(producedAnyText, producedAnyText ? DirectError.NONE
+                                : (heardSpeech ? DirectError.NO_TEXT : DirectError.EMPTY));
+                        }
+                    };
+                    main.postDelayed(stopTimeoutTask, 4_000L);
+                });
+            }
+        }
+
+        void cancel() {
+            if (cancelled.compareAndSet(false, true)) {
+                stopRequested.set(true);
+                main.post(() -> {
+                    if (stopTimeoutTask != null) {
+                        main.removeCallbacks(stopTimeoutTask);
+                        stopTimeoutTask = null;
+                    }
+                    SpeechRecognizer r = activeRef.getAndSet(null);
+                    if (r != null) {
+                        try {
+                            r.cancel();
+                        } catch (RuntimeException ignored) {}
+                        try {
+                            r.destroy();
+                        } catch (RuntimeException ignored) {}
+                    }
+                    finished.set(true);
+                    releaseLatch.countDown();
+                });
+            }
+        }
+
+        private void finishDirect(boolean ok, DirectError error) {
+            if (!finished.compareAndSet(false, true)) {
+                return;
+            }
+            if (stopTimeoutTask != null) {
+                main.removeCallbacks(stopTimeoutTask);
+                stopTimeoutTask = null;
+            }
+            SpeechRecognizer r = activeRef.getAndSet(null);
+            if (r != null) {
+                try {
+                    r.destroy();
+                } catch (RuntimeException ignored) {}
+            }
+            releaseLatch.countDown();
+            if (cancelled.get()) {
+                return;
+            }
+            listener.onLevel(0f);
+            if (ok) {
+                listener.onFinished(true);
+            } else {
+                listener.onError(error != null && error != DirectError.NONE ? error : DirectError.NO_TEXT);
+            }
+        }
+
+        private void startRecognizerOnMain() {
+            if (cancelled.get() || finished.get()) {
+                releaseLatch.countDown();
+                return;
+            }
+            SpeechRecognizer old = activeRef.getAndSet(null);
+            if (old != null) {
+                try {
+                    old.destroy();
+                } catch (RuntimeException ignored) {}
+            }
+            SpeechRecognizer recognizer = createRecognizer();
+            if (recognizer == null) {
+                finishDirect(false, DirectError.FAILED);
+                return;
+            }
+            activeRef.set(recognizer);
+            final boolean usedLangDetect = Build.VERSION.SDK_INT >= 34 && langDetectSupported;
+            final boolean usedSegmented = Build.VERSION.SDK_INT >= 33 && segmentedMicSupported;
+
+            recognizer.setRecognitionListener(new RecognitionListener() {
+                @Override public void onReadyForSpeech(Bundle params) {}
+
+                @Override
+                public void onBeginningOfSpeech() {
+                    heardSpeech = true;
+                }
+
+                @Override
+                public void onRmsChanged(float rmsdB) {
+                    if (!cancelled.get() && !finished.get() && !stopRequested.get()) {
+                        float lv = Math.min(1f, Math.max(0f, (rmsdB + 2f) / 12f));
+                        listener.onLevel(lv);
+                    }
+                }
+
+                @Override public void onBufferReceived(byte[] buffer) {}
+                @Override public void onEndOfSpeech() {}
+                @Override public void onEvent(int eventType, Bundle params) {}
+
+                @Override
+                public void onPartialResults(Bundle partialResults) {
+                    if (cancelled.get() || finished.get()) {
+                        return;
+                    }
+                    String text = extractPartialText(partialResults);
+                    if (text != null && !text.isEmpty()) {
+                        heardSpeech = true;
+                        lastPartial = text;
+                        listener.onPartial(text);
+                    }
+                }
+
+                @Override
+                public void onSegmentResults(Bundle segmentResults) {
+                    if (cancelled.get() || finished.get()) {
+                        return;
+                    }
+                    List<String> hyps = extractHypotheses(segmentResults);
+                    String chosen = chooseBestHypothesis(primaryLocale, hyps);
+                    Log.i(TAG, "OnlineVoice[direct/" + primaryLocale + "] segment hyps=" + hyps
+                        + " chosen=" + chosen);
+                    if (chosen != null && !chosen.isEmpty()) {
+                        heardSpeech = true;
+                        producedAnyText = true;
+                        lastPartial = null;
+                        listener.onSegment(chosen);
+                    }
+                }
+
+                @Override
+                public void onEndOfSegmentedSession() {
+                    if (cancelled.get() || finished.get()) {
+                        return;
+                    }
+                    Log.i(TAG, "OnlineVoice[direct/" + primaryLocale + "] endSegmented produced="
+                        + producedAnyText + " partial=" + lastPartial);
+                    if (lastPartial != null && !lastPartial.trim().isEmpty()) {
+                        String tail = lastPartial.trim();
+                        lastPartial = null;
+                        producedAnyText = true;
+                        listener.onSegment(tail);
+                    }
+                    finishDirect(producedAnyText, heardSpeech ? DirectError.NO_TEXT : DirectError.EMPTY);
+                }
+
+                @Override
+                public void onResults(Bundle results) {
+                    if (cancelled.get() || finished.get()) {
+                        return;
+                    }
+                    List<String> hyps = extractHypotheses(results);
+                    String chosen = chooseBestHypothesis(primaryLocale, hyps);
+                    Log.i(TAG, "OnlineVoice[direct/" + primaryLocale + "] results hyps=" + hyps
+                        + " chosen=" + chosen);
+                    if (chosen != null && !chosen.isEmpty()) {
+                        producedAnyText = true;
+                        lastPartial = null;
+                        listener.onSegment(chosen);
+                    } else if (lastPartial != null && !lastPartial.trim().isEmpty()) {
+                        String tail = lastPartial.trim();
+                        lastPartial = null;
+                        producedAnyText = true;
+                        listener.onSegment(tail);
+                    }
+                    finishDirect(producedAnyText, heardSpeech ? DirectError.NO_TEXT : DirectError.EMPTY);
+                }
+
+                @Override
+                public void onError(int error) {
+                    if (cancelled.get() || finished.get()) {
+                        return;
+                    }
+                    Log.w(TAG, "OnlineVoice[direct/" + primaryLocale + "] error=" + error
+                        + " produced=" + producedAnyText + " partial=" + lastPartial
+                        + " langDetect=" + usedLangDetect + " seg=" + usedSegmented);
+                    if (!producedAnyText && retryCount < 2
+                            && (error == SpeechRecognizer.ERROR_CLIENT
+                                || error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED
+                                || error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE)) {
+                        if (usedLangDetect) {
+                            langDetectSupported = false;
+                            retryCount++;
+                            startRecognizerOnMain();
+                            return;
+                        }
+                        if (usedSegmented) {
+                            segmentedMicSupported = false;
+                            retryCount++;
+                            startRecognizerOnMain();
+                            return;
+                        }
+                    }
+                    if (producedAnyText) {
+                        if (lastPartial != null && !lastPartial.trim().isEmpty()
+                                && (error == SpeechRecognizer.ERROR_NO_MATCH
+                                    || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)) {
+                            String tail = lastPartial.trim();
+                            lastPartial = null;
+                            listener.onSegment(tail);
+                        }
+                        finishDirect(true, DirectError.NONE);
+                        return;
+                    }
+                    if (lastPartial != null && !lastPartial.trim().isEmpty()
+                            && (error == SpeechRecognizer.ERROR_NO_MATCH
+                                || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)) {
+                        String tail = lastPartial.trim();
+                        lastPartial = null;
+                        producedAnyText = true;
+                        listener.onSegment(tail);
+                        finishDirect(true, DirectError.NONE);
+                        return;
+                    }
+                    DirectError err = (error == SpeechRecognizer.ERROR_NO_MATCH
+                            || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
+                        ? (heardSpeech ? DirectError.NO_TEXT : DirectError.EMPTY)
+                        : DirectError.FAILED;
+                    finishDirect(false, err);
+                }
+            });
+
+            try {
+                Intent intent = buildIntent(primaryLocale, context);
+                if (usedLangDetect) {
+                    intent.putExtra(RecognizerIntent.EXTRA_ENABLE_LANGUAGE_DETECTION, true);
+                    intent.putStringArrayListExtra(
+                        RecognizerIntent.EXTRA_LANGUAGE_DETECTION_ALLOWED_LANGUAGES,
+                        new ArrayList<>(Arrays.asList(primaryLocale, secondaryLocale)));
+                }
+                if (usedSegmented) {
+                    // GoogleTTSRecognitionService reads these with Intent.getIntExtra() — passing Long
+                    // throws ClassCastException internally and causes it to ignore EXTRA_SEGMENTED_SESSION!
+                    intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 4000);
+                    intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1500);
+                    intent.putExtra(
+                        RecognizerIntent.EXTRA_SEGMENTED_SESSION,
+                        RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS);
+                }
+                Log.i(TAG, "OnlineVoice directMic start locale=" + primaryLocale
+                    + " langDetect=" + usedLangDetect + " segmented=" + usedSegmented);
+                recognizer.startListening(intent);
+            } catch (RuntimeException error) {
+                Log.w(TAG, "OnlineVoice directMic startListening failed", error);
+                finishDirect(false, DirectError.FAILED);
+            }
+        }
+    }
 
     private final Context appContext;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ComponentName preferredService;
+    private final AtomicReference<CountDownLatch> lastSessionReleased = new AtomicReference<>(null);
     private volatile boolean pipeSupported = Build.VERSION.SDK_INT >= 33;
+    private volatile boolean langDetectSupported = Build.VERSION.SDK_INT >= 34;
+    private volatile boolean segmentedMicSupported = Build.VERSION.SDK_INT >= 33;
     private volatile boolean checkedSupport;
     private ConnectivityManager.NetworkCallback networkCallback;
 
@@ -153,11 +860,50 @@ final class OnlineVoice {
         });
     }
 
+    boolean isDirectMicReady() {
+        return isOnlineValidated() && SpeechRecognizer.isRecognitionAvailable(appContext);
+    }
+
+    DirectMicSession startDirectMicSession(DictationContext context, DirectListener listener) {
+        if (!isDirectMicReady() || listener == null) {
+            return null;
+        }
+        CountDownLatch releaseLatch = new CountDownLatch(1);
+        lastSessionReleased.set(releaseLatch);
+        DirectMicSession session = new DirectMicSession(context, listener, releaseLatch);
+        session.start();
+        return session;
+    }
+
     boolean isReadyToTry() {
         return Build.VERSION.SDK_INT >= 33
             && pipeSupported
             && isOnlineValidated()
             && SpeechRecognizer.isRecognitionAvailable(appContext);
+    }
+
+    LiveSession startLiveSession(String locale, DictationContext context) {
+        return startLiveSession(locale, context, null);
+    }
+
+    LiveSession startLiveSession(String locale, DictationContext context, PartialCallback partialCallback) {
+        if (!isReadyToTry()) {
+            return null;
+        }
+        ParcelFileDescriptor[] pipe;
+        try {
+            pipe = ParcelFileDescriptor.createPipe();
+        } catch (IOException error) {
+            Log.w(TAG, "Online live pipe creation failed", error);
+            return null;
+        }
+        CountDownLatch releaseLatch = new CountDownLatch(1);
+        CountDownLatch prev = lastSessionReleased.getAndSet(releaseLatch);
+        LiveSession session = new LiveSession(
+            locale, context != null ? context : DictationContext.EMPTY,
+            pipe[0], pipe[1], prev, releaseLatch, partialCallback);
+        session.start();
+        return session;
     }
 
     /**
@@ -185,6 +931,14 @@ final class OnlineVoice {
         return result;
     }
 
+    /** English-only retry used when a live my-MM session produced nothing on the EN keymap. */
+    String transcribeEnglish(short[] pcm, DictationContext context, BooleanSupplier cancelled) {
+        if (!isReadyToTry() || pcm == null || pcm.length == 0 || cancelled.getAsBoolean()) {
+            return null;
+        }
+        return recognizeWithLocale("en-US", pcm, context, cancelled, new boolean[]{false});
+    }
+
     private String recognizeWithLocale(String locale, short[] pcm, DictationContext context,
                                        BooleanSupplier cancelled, boolean[] abortSecondary) {
         ParcelFileDescriptor[] pipe;
@@ -197,6 +951,8 @@ final class OnlineVoice {
         final ParcelFileDescriptor readSide = pipe[0];
         final ParcelFileDescriptor writeSide = pipe[1];
 
+        final CountDownLatch releaseLatch = new CountDownLatch(1);
+        final CountDownLatch prevRelease = lastSessionReleased.getAndSet(releaseLatch);
         final CountDownLatch done = new CountDownLatch(1);
         final CountDownLatch readyForAudio = new CountDownLatch(1);
         final AtomicBoolean finished = new AtomicBoolean(false);
@@ -206,13 +962,14 @@ final class OnlineVoice {
         final AtomicReference<SpeechRecognizer> activeRef = new AtomicReference<>(null);
 
         final Thread writerThread = new Thread(
-            () -> streamPcm(writeSide, pcm, readyForAudio, cancelled), "OnlineVoicePipe");
+            () -> streamPcm(writeSide, pcm, prevRelease, readyForAudio, done, cancelled), "OnlineVoicePipe");
         writerThread.start();
 
         main.post(() -> {
             if (cancelled.getAsBoolean()) {
                 readyForAudio.countDown();
                 closeQuietly(readSide);
+                releaseLatch.countDown();
                 done.countDown();
                 return;
             }
@@ -220,6 +977,7 @@ final class OnlineVoice {
             if (recognizer == null) {
                 readyForAudio.countDown();
                 closeQuietly(readSide);
+                releaseLatch.countDown();
                 done.countDown();
                 return;
             }
@@ -272,6 +1030,7 @@ final class OnlineVoice {
                     }
                     if (finished.compareAndSet(false, true)) {
                         cleanupRecognizer(recognizer, readSide, activeRef);
+                        releaseLatch.countDown();
                         done.countDown();
                     }
                 }
@@ -295,6 +1054,7 @@ final class OnlineVoice {
                     }
                     if (finished.compareAndSet(false, true)) {
                         cleanupRecognizer(recognizer, readSide, activeRef);
+                        releaseLatch.countDown();
                         done.countDown();
                     }
                 }
@@ -322,6 +1082,7 @@ final class OnlineVoice {
                         if (!segmented.isEmpty()) {
                             bestResult.set(segmented);
                         } else if (partialResult.get() != null
+                                && !isLikelyTruncated(partialResult.get(), pcm.length)
                                 && (error == SpeechRecognizer.ERROR_NO_MATCH
                                     || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)) {
                             bestResult.set(partialResult.get());
@@ -329,6 +1090,7 @@ final class OnlineVoice {
                     }
                     if (finished.compareAndSet(false, true)) {
                         cleanupRecognizer(recognizer, readSide, activeRef);
+                        releaseLatch.countDown();
                         done.countDown();
                     }
                 }
@@ -351,17 +1113,21 @@ final class OnlineVoice {
                 abortSecondary[0] = true;
                 if (finished.compareAndSet(false, true)) {
                     cleanupRecognizer(recognizer, readSide, activeRef);
+                    releaseLatch.countDown();
                     done.countDown();
                 }
             }
         });
 
         try {
-            long timeoutMs = Math.min(9_000L, PIPE_TIMEOUT_MS + (pcm.length * 550L) / SAMPLE_RATE);
+            long timeoutMs = Math.min(18_000L, PIPE_TIMEOUT_MS + (pcm.length * 1150L) / SAMPLE_RATE);
             long deadline = System.currentTimeMillis() + timeoutMs;
             while (System.currentTimeMillis() < deadline) {
                 if (cancelled.getAsBoolean()) {
-                    main.post(() -> cleanupRecognizer(activeRef.get(), readSide, activeRef));
+                    main.post(() -> {
+                        cleanupRecognizer(activeRef.get(), readSide, activeRef);
+                        releaseLatch.countDown();
+                    });
                     return null;
                 }
                 if (done.await(80, TimeUnit.MILLISECONDS)) {
@@ -374,11 +1140,17 @@ final class OnlineVoice {
                 if (bestResult.get() == null && !segmented.isEmpty()) {
                     bestResult.set(segmented);
                 }
-                main.post(() -> cleanupRecognizer(activeRef.get(), readSide, activeRef));
+                main.post(() -> {
+                    cleanupRecognizer(activeRef.get(), readSide, activeRef);
+                    releaseLatch.countDown();
+                });
             }
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
-            main.post(() -> cleanupRecognizer(activeRef.get(), readSide, activeRef));
+            main.post(() -> {
+                cleanupRecognizer(activeRef.get(), readSide, activeRef);
+                releaseLatch.countDown();
+            });
             return null;
         } finally {
             readyForAudio.countDown();
@@ -470,7 +1242,15 @@ final class OnlineVoice {
     }
 
     private static void streamPcm(ParcelFileDescriptor writeSide, short[] pcm,
-                                  CountDownLatch readyForAudio, BooleanSupplier cancelled) {
+                                  CountDownLatch prevRelease, CountDownLatch readyForAudio,
+                                  CountDownLatch done, BooleanSupplier cancelled) {
+        if (prevRelease != null) {
+            try {
+                prevRelease.await(300, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
         byte[] chunk = new byte[3200]; // 100 ms @ 16 kHz 16-bit mono
         try (OutputStream out = new ParcelFileDescriptor.AutoCloseOutputStream(writeSide)) {
             Arrays.fill(chunk, (byte) 0);
@@ -518,8 +1298,13 @@ final class OnlineVoice {
                         sleepQuietly(CHUNK_PACE_MS);
                     }
                 }
+                out.flush();
+                try {
+                    done.await(300, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
             }
-            out.flush();
         } catch (IOException ignored) {
             // Broken pipe is expected if recognizer canceled or finished early.
         }
@@ -538,22 +1323,26 @@ final class OnlineVoice {
             return Collections.emptyList();
         }
         List<String> out = new ArrayList<>();
-        ArrayList<String> matches = bundle.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
-        if (matches != null) {
-            for (String m : matches) {
+        Object raw = bundle.get(SpeechRecognizer.RESULTS_RECOGNITION);
+        if (raw instanceof List<?>) {
+            for (Object item : (List<?>) raw) {
+                if (item != null) {
+                    String s = item.toString().trim();
+                    if (!s.isEmpty()) {
+                        out.add(s);
+                    }
+                }
+            }
+        } else if (raw instanceof String[]) {
+            for (String m : (String[]) raw) {
                 if (m != null && !m.trim().isEmpty()) {
                     out.add(m.trim());
                 }
             }
-        }
-        if (out.isEmpty()) {
-            String[] arr = bundle.getStringArray(SpeechRecognizer.RESULTS_RECOGNITION);
-            if (arr != null) {
-                for (String m : arr) {
-                    if (m != null && !m.trim().isEmpty()) {
-                        out.add(m.trim());
-                    }
-                }
+        } else if (raw instanceof CharSequence) {
+            String s = raw.toString().trim();
+            if (!s.isEmpty()) {
+                out.add(s);
             }
         }
         if (out.isEmpty() && Build.VERSION.SDK_INT >= 34) {
@@ -603,17 +1392,27 @@ final class OnlineVoice {
     }
 
     private static String firstFromKey(Bundle bundle, String key) {
-        ArrayList<String> list = bundle.getStringArrayList(key);
-        if (list != null) {
-            for (String item : list) {
+        Object raw = bundle.get(key);
+        if (raw instanceof List<?>) {
+            for (Object item : (List<?>) raw) {
+                if (item != null) {
+                    String s = item.toString().trim();
+                    if (!s.isEmpty()) {
+                        return s;
+                    }
+                }
+            }
+        } else if (raw instanceof String[]) {
+            for (String item : (String[]) raw) {
                 if (item != null && !item.trim().isEmpty()) {
                     return item.trim();
                 }
             }
-        }
-        CharSequence single = bundle.getCharSequence(key);
-        if (single != null && !single.toString().trim().isEmpty()) {
-            return single.toString().trim();
+        } else if (raw instanceof CharSequence) {
+            String s = raw.toString().trim();
+            if (!s.isEmpty()) {
+                return s;
+            }
         }
         return null;
     }
@@ -704,13 +1503,28 @@ final class OnlineVoice {
             || (cp >= 0xA9E0 && cp <= 0xA9FF));
     }
 
+    static boolean isLikelyTruncated(String text, int voicedSamples) {
+        if (text == null || text.trim().isEmpty()) {
+            return true;
+        }
+        float voicedSec = voicedSamples / (float) SAMPLE_RATE;
+        if (voicedSec < 2.8f) {
+            return false;
+        }
+        int nonSpaceChars = (int) text.codePoints()
+            .filter(cp -> !Character.isWhitespace(cp))
+            .count();
+        int minExpected = Math.max(8, (int) Math.floor(voicedSec * 3.4f));
+        return nonSpaceChars < minExpected;
+    }
+
     private static String keysOf(Bundle bundle) {
         if (bundle == null) {
             return "null";
         }
         try {
             Set<String> keys = bundle.keySet();
-            return keys != null ? keys.toString() : "[]";
+            return keys != null ? new ArrayList<>(keys).toString() : "[]";
         } catch (RuntimeException ignored) {
             return "[?]";
         }

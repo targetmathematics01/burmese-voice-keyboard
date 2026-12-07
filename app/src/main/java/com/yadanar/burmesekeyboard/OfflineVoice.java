@@ -17,6 +17,7 @@ import org.json.JSONException;
 import java.io.File;
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -25,6 +26,8 @@ import java.util.concurrent.LinkedBlockingQueue;
 final class OfflineVoice {
     interface Listener {
         void onLevel(float level);
+        /** Live, not-yet-final text to show underlined while the user is still speaking. */
+        void onPartialText(String text);
         void onSegmentText(String text);
         void onProcessing(int engineMessage);
         void onFinished(boolean producedText);
@@ -36,14 +39,39 @@ final class OfflineVoice {
         private volatile boolean cancelled;
         private OrtSession.RunOptions running;
         private RajSpeech.CancelToken rajCancel;
+        private OnlineVoice.DirectMicSession directMic;
+
+        synchronized void attachDirectMic(OnlineVoice.DirectMicSession session) {
+            if (cancelled) {
+                if (session != null) {
+                    session.cancel();
+                }
+                return;
+            }
+            this.directMic = session;
+            if (stopRequested && session != null) {
+                session.stop();
+            }
+        }
 
         void stop() {
             stopRequested = true;
+            OnlineVoice.DirectMicSession dm;
+            synchronized (this) {
+                dm = directMic;
+            }
+            if (dm != null) {
+                dm.stop();
+            }
         }
 
         synchronized void cancel() {
             cancelled = true;
             stopRequested = true;
+            if (directMic != null) {
+                directMic.cancel();
+                directMic = null;
+            }
             if (rajCancel != null) {
                 rajCancel.cancel();
             }
@@ -88,17 +116,34 @@ final class OfflineVoice {
     private static final int RATE = 16_000;
     private static final int FRAME = RATE / 50; // 320 samples (20 ms)
     private static final int STARTUP_SKIP_FRAMES = 3; // 60 ms tap/pop skip
-    private static final int PRE_ROLL_FRAMES = 18; // 360 ms pre-speech buffer
+    private static final int PRE_ROLL_FRAMES = 22; // 440 ms pre-speech buffer
     private static final int MIN_SPEECH_FRAMES = 3; // 60 ms onset confirmation
     private static final int MIN_VALID_PHRASE_SAMPLES = RATE / 5; // 200 ms minimum voiced speech
-    private static final int PHRASE_SILENCE_FRAMES = 42; // 840 ms pause commits live phrase
-    private static final int RETAINED_SILENCE_SAMPLES = RATE / 4; // 250 ms tail padding
+    private static final int SHORT_PHRASE_SILENCE_FRAMES = 52; // < 4 s phrase: 1.04 s pause ends it
+    private static final int MID_PHRASE_SILENCE_FRAMES = 36; // 4-8 s phrase: 0.72 s pause
+    private static final int LONG_PHRASE_SILENCE_FRAMES = 26; // > 8 s phrase: 0.52 s pause (keeps clause intact)
+    private static final int SOFT_PHRASE_SAMPLES = RATE * 11; // > 11 s: commit on any 120 ms gap
+    private static final int RETAINED_SILENCE_SAMPLES = RATE * 2 / 5; // 400 ms tail padding
     private static final int WAIT_INITIAL_SPEECH_FRAMES = 400; // 8.0 s initial wait
-    private static final int WAIT_NEXT_PHRASE_FRAMES = 95; // +1.9 s after a committed phrase (~2.74 s total)
-    private static final int MAX_PHRASE_SAMPLES = RATE * 10; // 10 s per streamed chunk
+    private static final int WAIT_NEXT_PHRASE_FRAMES = 110; // +2.2 s after a committed phrase
+    private static final int MAX_PHRASE_SAMPLES = RATE * 18; // hard cap; continues seamlessly into next phrase
     private static final int MAX_SESSION_FRAMES = 3_000; // 60 s continuous session cap
     private static final long IDLE_RELEASE_MS = 120_000L;
-    private static final short[] END_MARKER = new short[0];
+
+    /** One captured phrase: full raw PCM (for Raj/Nara) plus its live Google session (if any). */
+    private static final class CapturedSegment {
+        final short[] pcm;
+        final int voicedSamples;
+        final OnlineVoice.LiveSession liveOnline;
+
+        CapturedSegment(short[] pcm, int voicedSamples, OnlineVoice.LiveSession liveOnline) {
+            this.pcm = pcm;
+            this.voicedSamples = voicedSamples;
+            this.liveOnline = liveOnline;
+        }
+    }
+
+    private static final CapturedSegment END_SEGMENT = new CapturedSegment(new short[0], 0, null);
 
     private final Context appContext;
     private final AssetManager assets;
@@ -116,11 +161,18 @@ final class OfflineVoice {
         this.online = new OnlineVoice(this.appContext);
     }
 
-    enum EngineMode { GOOGLE_ONLINE, RAJ_OFFLINE, NARA_OFFLINE }
+    enum EngineMode { GEMINI_ONLINE, GOOGLE_ONLINE, RAJ_OFFLINE, NARA_OFFLINE }
+
+    private boolean isGeminiConfigured() {
+        android.content.SharedPreferences prefs =
+            appContext.getSharedPreferences(GeminiCorrector.PREFS, Context.MODE_PRIVATE);
+        return !prefs.getString(GeminiCorrector.PREF_KEY, "").isEmpty()
+            && !prefs.getString(GeminiCorrector.PREF_MODEL, "").isEmpty();
+    }
 
     EngineMode activeEngineHint() {
-        if (online.isReadyToTry()) {
-            return EngineMode.GOOGLE_ONLINE;
+        if (online.isDirectMicReady()) {
+            return isGeminiConfigured() ? EngineMode.GEMINI_ONLINE : EngineMode.GOOGLE_ONLINE;
         }
         return RajSpeech.isCpuSupported() && RajAssets.findReadyDirectory(appContext) != null
             ? EngineMode.RAJ_OFFLINE : EngineMode.NARA_OFFLINE;
@@ -137,9 +189,9 @@ final class OfflineVoice {
             worker.execute(() -> {
                 try {
                     ensurePolisher();
-                    // Keep heavyweight local models unloaded while Google online voice is active;
+                    // Keep heavyweight local models unloaded while online voice is active;
                     // pre-warm Raj/Nara immediately when offline so local dictation is instant.
-                    if (!online.isReadyToTry()) {
+                    if (!online.isDirectMicReady()) {
                         File rajDir = RajSpeech.isCpuSupported() ? RajAssets.findReadyDirectory(appContext) : null;
                         if (rajDir != null) {
                             ensureRaj(rajDir);
@@ -158,20 +210,82 @@ final class OfflineVoice {
     Session start(DictationContext initialContext, Listener listener) {
         main.removeCallbacks(releaseIdleModel);
         Session session = new Session();
-        BlockingQueue<short[]> segments = new LinkedBlockingQueue<>();
+        final DictationContext liveContext = initialContext != null ? initialContext : DictationContext.EMPTY;
+
+        // Mode B (Online + no Gemini key): Gboard-style direct microphone SpeechRecognizer
+        // (zero AudioRecord, zero pipe, native noise filter & continuous segments).
+        if (!isGeminiConfigured() && online.isDirectMicReady()) {
+            final DictationContext[] rolling = {liveContext};
+            OnlineVoice.DirectMicSession dm = online.startDirectMicSession(liveContext,
+                new OnlineVoice.DirectListener() {
+                    @Override
+                    public void onLevel(float level) {
+                        if (!session.cancelled) {
+                            listener.onLevel(level);
+                        }
+                    }
+
+                    @Override
+                    public void onPartial(String text) {
+                        if (!session.cancelled) {
+                            listener.onPartialText(MixedSpeechFixer.fix(text));
+                        }
+                    }
+
+                    @Override
+                    public void onSegment(String text) {
+                        if (session.cancelled || text == null || text.trim().isEmpty()) {
+                            return;
+                        }
+                        String fixed = MixedSpeechFixer.fix(text);
+                        VoicePolisher p = polisher;
+                        String out = p != null ? p.polish(fixed, rolling[0]).trim() : fixed.trim();
+                        if (hasRecognizedText(out)) {
+                            rolling[0] = rolling[0].afterSpeech(out, true);
+                            Log.i("BurmeseDictation", "Voice route: Google Direct Mic");
+                            listener.onSegmentText(out);
+                        }
+                    }
+
+                    @Override
+                    public void onFinished(boolean producedText) {
+                        if (!session.cancelled) {
+                            listener.onFinished(producedText);
+                        }
+                    }
+
+                    @Override
+                    public void onError(OnlineVoice.DirectError error) {
+                        if (!session.cancelled) {
+                            int msg = error == OnlineVoice.DirectError.EMPTY ? R.string.voice_empty
+                                : error == OnlineVoice.DirectError.FAILED ? R.string.voice_failed
+                                : R.string.voice_no_text;
+                            listener.onError(msg);
+                        }
+                    }
+                });
+            if (dm != null) {
+                session.attachDirectMic(dm);
+                return session;
+            }
+        }
+
+        // Mode A (Online + Gemini key: direct WAV audio to Gemini) or Mode C (Offline: Raj/Nara).
+        final boolean useGeminiAudio = isGeminiConfigured() && online.isDirectMicReady();
+        BlockingQueue<CapturedSegment> segments = new LinkedBlockingQueue<>();
         final boolean[] captureFailed = {false};
         final boolean[] hadAudioFrames = {false};
 
         Thread captureThread = new Thread(() -> {
             try {
-                captureLoop(session, segments, hadAudioFrames, listener);
+                captureLoop(session, segments, hadAudioFrames, listener, liveContext, !useGeminiAudio);
             } catch (RuntimeException error) {
                 captureFailed[0] = true;
                 if (!session.cancelled) {
                     Log.e("BurmeseDictation", "Microphone capture failed", error);
                 }
             } finally {
-                segments.offer(END_MARKER);
+                segments.offer(END_SEGMENT);
             }
         }, "BurmeseVoiceCapture");
         captureThread.setPriority(Thread.MAX_PRIORITY - 1);
@@ -179,7 +293,8 @@ final class OfflineVoice {
 
         worker.execute(() -> {
             try {
-                transcribeSegments(session, initialContext, segments, captureFailed, hadAudioFrames, listener);
+                transcribeSegments(session, initialContext, segments, captureFailed, hadAudioFrames,
+                    useGeminiAudio, listener);
             } catch (IOException | JSONException | OrtException | RuntimeException | LinkageError error) {
                 session.stop();
                 if (!session.cancelled) {
@@ -235,8 +350,26 @@ final class OfflineVoice {
     }
 
     private void transcribeSegments(Session session, DictationContext initialContext,
-                                    BlockingQueue<short[]> segments, boolean[] captureFailed,
-                                    boolean[] hadAudioFrames, Listener listener)
+                                    BlockingQueue<CapturedSegment> segments, boolean[] captureFailed,
+                                    boolean[] hadAudioFrames, boolean useGeminiAudio, Listener listener)
+            throws IOException, JSONException, OrtException {
+        try {
+            transcribeSegmentsInner(session, initialContext, segments, captureFailed, hadAudioFrames,
+                useGeminiAudio, listener);
+        } finally {
+            // Never leak live Google sessions left in the queue on cancel / exception.
+            CapturedSegment leftover;
+            while ((leftover = segments.poll()) != null) {
+                if (leftover.liveOnline != null) {
+                    leftover.liveOnline.cancel();
+                }
+            }
+        }
+    }
+
+    private void transcribeSegmentsInner(Session session, DictationContext initialContext,
+                                         BlockingQueue<CapturedSegment> segments, boolean[] captureFailed,
+                                         boolean[] hadAudioFrames, boolean useGeminiAudio, Listener listener)
             throws IOException, JSONException, OrtException {
         ensurePolisher();
         DictationContext rollingContext = initialContext != null ? initialContext : DictationContext.EMPTY;
@@ -244,31 +377,96 @@ final class OfflineVoice {
         boolean sawAnySegment = false;
 
         while (!session.cancelled) {
-            short[] audio;
+            CapturedSegment seg;
             try {
-                audio = segments.take();
+                seg = segments.take();
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
                 return;
             }
-            if (audio == END_MARKER) {
+            if (seg == END_SEGMENT) {
                 break;
             }
+            short[] audio = seg.pcm;
             sawAnySegment = true;
             if (session.stopRequested) {
                 post(session, () -> listener.onProcessing(processingLabelFor(activeEngineHint())));
             }
             String text = null;
+            boolean geminiHeardSilence = false;
             File rajDir = RajSpeech.isCpuSupported() ? RajAssets.findReadyDirectory(appContext) : null;
             boolean hasRaj = rajDir != null;
-            // 1. Online: use Google SpeechRecognizer first for low-latency cloud transcription.
-            if (!session.cancelled && online.isReadyToTry()) {
+
+            // 0. Online + Gemini key: send compressed AAC audio directly to Gemini Flash
+            //    (with automatic Flash-Lite fallback on 429) for full Burmese+English context accuracy.
+            if (useGeminiAudio && !session.cancelled && online.isDirectMicReady()) {
+                android.content.SharedPreferences prefs =
+                    appContext.getSharedPreferences(GeminiCorrector.PREFS, Context.MODE_PRIVATE);
+                GeminiCorrector.upgradeAudioModelsIfNeeded(prefs);
+                String gKey = prefs.getString(GeminiCorrector.PREF_KEY, "");
+                String gModel = prefs.getString(GeminiCorrector.PREF_MODEL, "");
+                String gFallback = prefs.getString(GeminiCorrector.PREF_FALLBACK_MODEL, "");
+                if (!gKey.isEmpty() && !gModel.isEmpty()) {
+                    post(session, () -> listener.onProcessing(R.string.voice_processing_gemini));
+                    long t0 = System.currentTimeMillis();
+                    String rawGemini = GeminiCorrector.transcribeAudio(
+                        gKey, gModel, gFallback, rollingContext.rawBefore, audio, RATE,
+                        rollingContext.burmeseKeyboard, 20_000);
+                    long ms = System.currentTimeMillis() - t0;
+                    if (rawGemini != null && !session.cancelled) {
+                        if (rawGemini.isEmpty()) {
+                            geminiHeardSilence = true;
+                            Log.i("BurmeseDictation", "Gemini Direct Audio (" + ms + " ms): [silence]");
+                        } else {
+                            String polished = polisher.polish(MixedSpeechFixer.fix(rawGemini), rollingContext).trim();
+                            if (hasRecognizedText(polished)) {
+                                text = polished;
+                                Log.i("BurmeseDictation", "Voice route: Gemini Direct Audio ("
+                                    + ms + " ms): " + text);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 1. Online fallback (only if Gemini Audio unavailable/failed): Google SpeechRecognizer.
+            if (!hasRecognizedText(text) && !geminiHeardSilence && !session.cancelled
+                    && (seg.liveOnline != null || online.isReadyToTry())) {
                 post(session, () -> listener.onProcessing(R.string.voice_processing_google));
-                boolean allowEnglishFallback = !rollingContext.burmeseKeyboard;
-                String onlineRaw = online.transcribeSegment(
-                    audio, rollingContext, allowEnglishFallback, () -> session.cancelled);
+                String onlineRaw = null;
+                boolean incomplete = false;
+                List<String> alternatives = null;
+                if (seg.liveOnline != null) {
+                    OnlineVoice.RecognitionOutcome outcome = seg.liveOnline.awaitResult(() -> session.cancelled);
+                    boolean networkFailure = false;
+                    if (outcome != null) {
+                        onlineRaw = outcome.text;
+                        incomplete = outcome.incomplete;
+                        networkFailure = outcome.networkFailure;
+                        alternatives = outcome.alternatives;
+                        if (onlineRaw == null && !hasRaj && outcome.partial != null) {
+                            // Without Raj, an unfinalized Google partial still beats Nara SAR.
+                            onlineRaw = outcome.partial;
+                        }
+                    }
+                    if (onlineRaw == null && !rollingContext.burmeseKeyboard && !networkFailure
+                            && !hasRaj && online.isReadyToTry() && !session.cancelled) {
+                        onlineRaw = online.transcribeEnglish(audio, rollingContext, () -> session.cancelled);
+                        incomplete = false;
+                    }
+                } else {
+                    boolean allowEnglishFallback = !rollingContext.burmeseKeyboard;
+                    onlineRaw = online.transcribeSegment(
+                        audio, rollingContext, allowEnglishFallback, () -> session.cancelled);
+                }
                 if (onlineRaw != null && !session.cancelled) {
-                    if (onlineRaw.contains("***") && hasRaj) {
+                    if (hasRaj && incomplete) {
+                        Log.i("BurmeseDictation", "OnlineVoice result incomplete (" + onlineRaw
+                            + "), routing full audio to Raj AI");
+                    } else if (hasRaj && OnlineVoice.isLikelyTruncated(onlineRaw, seg.voicedSamples)) {
+                        Log.i("BurmeseDictation", "OnlineVoice output likely truncated (" + onlineRaw
+                            + " for " + (seg.voicedSamples / (float) RATE) + "s voiced), routing full audio to Raj AI");
+                    } else if (onlineRaw.contains("***") && hasRaj) {
                         Log.i("BurmeseDictation", "OnlineVoice masked word detected, routing to Raj AI");
                     } else if (hasRaj && rollingContext.burmeseKeyboard
                             && !OnlineVoice.containsBurmeseScript(onlineRaw)) {
@@ -276,7 +474,8 @@ final class OfflineVoice {
                             "OnlineVoice returned non-Burmese text on Burmese layout ("
                             + onlineRaw + "), routing to bilingual Raj AI");
                     } else {
-                        String polished = polisher.polish(onlineRaw, rollingContext).trim();
+                        String fixed = aiCorrect(rollingContext, MixedSpeechFixer.fix(onlineRaw), alternatives);
+                        String polished = polisher.polish(fixed, rollingContext).trim();
                         if (hasRecognizedText(polished)) {
                             text = polished;
                             Log.i("BurmeseDictation", "Voice route: Google Online");
@@ -285,28 +484,54 @@ final class OfflineVoice {
                 }
             }
             // 2. Offline, code-switched fallback, or Google empty/error fallback: local Raj-0.6B LLM.
-            if (!hasRecognizedText(text) && hasRaj && !session.cancelled) {
+            //    Long audio is cut at pauses into <= 9 s pieces: Raj's cost grows much faster than
+            //    linearly with length (33 s took ~100 s), and each piece is shown as soon as it's ready.
+            boolean committedPieces = false;
+            if (!hasRecognizedText(text) && !geminiHeardSilence && hasRaj && !session.cancelled) {
                 post(session, () -> listener.onProcessing(R.string.voice_processing_raj));
                 try {
                     ensureRaj(rajDir);
-                    RajSpeech.CancelToken token = session.beginRajInference();
-                    if (token != null) {
+                    List<short[]> pieces = PcmSplitter.split(audio, 5f, 9f);
+                    for (int p = 0; p < pieces.size() && !session.cancelled; p++) {
+                        RajSpeech.CancelToken token = session.beginRajInference();
+                        if (token == null) {
+                            break;
+                        }
+                        String rawRaj;
                         try {
-                            String rawRaj = raj.transcribe(audio, token);
-                            if (hasRecognizedText(rawRaj) && !session.cancelled) {
-                                text = polisher.polish(rawRaj, rollingContext).trim();
-                                Log.i("BurmeseDictation", "Voice route: Raj Offline LLM");
-                            }
+                            rawRaj = raj.transcribe(AudioConditioner.normalizeSpeech(pieces.get(p)), token);
                         } finally {
                             session.endRajInference();
                         }
+                        Log.i("BurmeseDictation", "Raj piece " + (p + 1) + "/" + pieces.size()
+                            + " (" + (pieces.get(p).length / (float) RATE) + "s): " + rawRaj);
+                        if (!hasRecognizedText(rawRaj) || session.cancelled) {
+                            continue;
+                        }
+                        String piece = polisher.polish(
+                            aiCorrect(rollingContext, MixedSpeechFixer.fix(rawRaj), null), rollingContext).trim();
+                        if (!hasRecognizedText(piece)) {
+                            continue;
+                        }
+                        if (pieces.size() == 1) {
+                            text = piece;
+                        } else {
+                            committedPieces = true;
+                            producedAnyText = true;
+                            rollingContext = rollingContext.afterSpeech(piece, true);
+                            final String committedPiece = piece;
+                            post(session, () -> listener.onSegmentText(committedPiece));
+                        }
+                    }
+                    if (hasRecognizedText(text) || committedPieces) {
+                        Log.i("BurmeseDictation", "Voice route: Raj Offline LLM (pieces=" + pieces.size() + ")");
                     }
                 } catch (IOException | RuntimeException | LinkageError error) {
                     Log.w("BurmeseDictation", "Raj inference fallback to Nara", error);
                 }
             }
             // 3. Final offline fallback: bundled Nara SAR ONNX.
-            if (!hasRecognizedText(text) && !session.cancelled) {
+            if (!hasRecognizedText(text) && !geminiHeardSilence && !committedPieces && !session.cancelled) {
                 post(session, () -> listener.onProcessing(R.string.voice_processing_nara));
                 ensureModel();
                 OrtSession.RunOptions options = session.beginInference();
@@ -347,6 +572,34 @@ final class OfflineVoice {
         }
         final boolean ok = producedAnyText;
         post(session, () -> listener.onFinished(ok));
+    }
+
+    /**
+     * Optional Gemini context correction (only with the user's own key, only when online).
+     * Any failure or a > 3.5 s wait keeps the recognizer text unchanged.
+     */
+    private String aiCorrect(DictationContext ctx, String text, List<String> alternatives) {
+        if (text == null || text.trim().isEmpty()) {
+            return text;
+        }
+        android.content.SharedPreferences prefs =
+            appContext.getSharedPreferences(GeminiCorrector.PREFS, Context.MODE_PRIVATE);
+        String key = prefs.getString(GeminiCorrector.PREF_KEY, "");
+        String model = prefs.getString(GeminiCorrector.PREF_MODEL, "");
+        if (key.isEmpty() || model.isEmpty() || !online.isReadyToTry()) {
+            return text;
+        }
+        long t0 = System.currentTimeMillis();
+        String fixed = GeminiCorrector.correct(key, model, ctx != null ? ctx.rawBefore : "",
+            text, alternatives, 3_500);
+        long ms = System.currentTimeMillis() - t0;
+        if (fixed == null) {
+            Log.i("BurmeseDictation", "Gemini unavailable (" + ms + " ms), kept: " + text);
+            return text;
+        }
+        Log.i("BurmeseDictation", "Gemini " + (fixed.equals(text) ? "kept" : "fixed")
+            + " (" + ms + " ms): " + text + (fixed.equals(text) ? "" : " -> " + fixed));
+        return fixed;
     }
 
     private static boolean hasRecognizedText(String text) {
@@ -390,8 +643,9 @@ final class OfflineVoice {
         }
     }
 
-    private void captureLoop(Session session, BlockingQueue<short[]> segments,
-                             boolean[] hadVoiceAttempt, Listener listener) {
+    private void captureLoop(Session session, BlockingQueue<CapturedSegment> segments,
+                             boolean[] hadVoiceAttempt, Listener listener, DictationContext liveContext,
+                             boolean useLiveGooglePipe) {
         int minBytes = AudioRecord.getMinBufferSize(
             RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
         if (minBytes <= 0) {
@@ -412,7 +666,7 @@ final class OfflineVoice {
             if (mic.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) {
                 throw new IllegalStateException("Microphone failed to start");
             }
-            streamPhrases(mic, session, segments, hadVoiceAttempt, listener);
+            streamPhrases(mic, session, segments, hadVoiceAttempt, listener, liveContext, useLiveGooglePipe);
         } finally {
             try {
                 if (mic.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
@@ -424,9 +678,26 @@ final class OfflineVoice {
         }
     }
 
-    private void streamPhrases(AudioRecord mic, Session session, BlockingQueue<short[]> segments,
-                               boolean[] hadVoiceAttempt, Listener listener) {
+    private void streamPhrases(AudioRecord mic, Session session, BlockingQueue<CapturedSegment> segments,
+                               boolean[] hadVoiceAttempt, Listener listener, DictationContext liveContext,
+                               boolean useLiveGooglePipe) {
+        OnlineVoice.LiveSession[] activeLive = {null};
+        try {
+            streamPhrasesInner(mic, session, segments, hadVoiceAttempt, listener, liveContext,
+                useLiveGooglePipe, activeLive);
+        } finally {
+            if (activeLive[0] != null) {
+                activeLive[0].cancel();
+                activeLive[0] = null;
+            }
+        }
+    }
+
+    private void streamPhrasesInner(AudioRecord mic, Session session, BlockingQueue<CapturedSegment> segments,
+                                    boolean[] hadVoiceAttempt, Listener listener, DictationContext liveContext,
+                                    boolean useLiveGooglePipe, OnlineVoice.LiveSession[] activeLive) {
         short[] rawFrame = new short[FRAME];
+        int voicedSamplesInPhrase = 0;
         short[][] preRoll = new short[PRE_ROLL_FRAMES][FRAME];
         int preRollIndex = 0;
         int preRollFilled = 0;
@@ -495,10 +766,12 @@ final class OfflineVoice {
             double sustainThreshold = Math.max(30.0, noiseFloor * 1.60);
             boolean voiced = speechRms >= (inSpeech ? sustainThreshold : onsetThreshold);
 
+            // Always keep the latest 440 ms in the ring so a phrase that starts right after a
+            // committed one still gets its (silent) lead-in.
+            System.arraycopy(rawFrame, 0, preRoll[preRollIndex], 0, FRAME);
+            preRollIndex = (preRollIndex + 1) % PRE_ROLL_FRAMES;
+
             if (!inSpeech) {
-                // Save clean raw frame into pre-roll circular buffer
-                System.arraycopy(rawFrame, 0, preRoll[preRollIndex], 0, FRAME);
-                preRollIndex = (preRollIndex + 1) % PRE_ROLL_FRAMES;
                 if (preRollFilled < PRE_ROLL_FRAMES) {
                     preRollFilled++;
                 }
@@ -518,6 +791,16 @@ final class OfflineVoice {
                             phraseLen += FRAME;
                         }
                         lastVoiceEndInPhrase = phraseLen;
+                        voicedSamplesInPhrase = MIN_SPEECH_FRAMES * FRAME;
+                        // Open a live Google session only when live pipe mode is requested.
+                        if (useLiveGooglePipe && online.isReadyToTry()) {
+                            activeLive[0] = openLive(session, liveContext, listener);
+                            if (activeLive[0] != null) {
+                                for (int k = 0; k < preRollFilled; k++) {
+                                    activeLive[0].writeFrame(preRoll[(startSlot + k) % PRE_ROLL_FRAMES], FRAME);
+                                }
+                            }
+                        }
                     }
                 } else {
                     consecutiveVoice = Math.max(0, consecutiveVoice - 1);
@@ -535,9 +818,13 @@ final class OfflineVoice {
                     System.arraycopy(rawFrame, 0, phraseBuffer, phraseLen, read);
                     phraseLen += read;
                 }
+                if (activeLive[0] != null) {
+                    activeLive[0].writeFrame(rawFrame, read);
+                }
                 if (voiced) {
                     silenceFrames = 0;
                     lastVoiceEndInPhrase = phraseLen;
+                    voicedSamplesInPhrase += read;
                 } else {
                     silenceFrames++;
                     if (speechRms < noiseFloor) {
@@ -545,19 +832,51 @@ final class OfflineVoice {
                     }
                 }
 
-                boolean pauseComplete = silenceFrames >= PHRASE_SILENCE_FRAMES;
-                boolean maxChunkReached = phraseLen >= MAX_PHRASE_SAMPLES && silenceFrames >= 6;
-                if (pauseComplete || maxChunkReached || phraseLen >= phraseBuffer.length - FRAME) {
+                // Adaptive phrase end (like Gboard): the longer the phrase, the shorter the pause
+                // needed to commit it, so long talks are sent in quick ~5-12 s pieces instead of
+                // one 30 s blob that Google times out on and Raj needs minutes for.
+                float phraseSec = phraseLen / (float) RATE;
+                int requiredSilence = phraseSec < 4f ? SHORT_PHRASE_SILENCE_FRAMES
+                    : phraseSec < 8f ? MID_PHRASE_SILENCE_FRAMES : LONG_PHRASE_SILENCE_FRAMES;
+                boolean pauseComplete = silenceFrames >= requiredSilence;
+                boolean maxChunkReached = phraseLen >= SOFT_PHRASE_SAMPLES && silenceFrames >= 6;
+                boolean bufferFull = phraseLen >= MAX_PHRASE_SAMPLES;
+                if (pauseComplete || maxChunkReached || bufferFull) {
                     int endSample = Math.min(phraseLen, lastVoiceEndInPhrase + RETAINED_SILENCE_SAMPLES);
+                    Log.i("BurmeseDictation", "Phrase commit reason="
+                        + (pauseComplete ? "pause" : maxChunkReached ? "softCap" : "hardCap")
+                        + " len=" + phraseSec + "s voiced="
+                        + (voicedSamplesInPhrase / (float) RATE) + "s");
+                    OnlineVoice.LiveSession live = activeLive[0];
+                    activeLive[0] = null;
                     if (endSample >= MIN_VALID_PHRASE_SAMPLES) {
-                        segments.offer(Arrays.copyOf(phraseBuffer, endSample));
+                        if (live != null) {
+                            live.finishInput(Math.max(8, 26 - silenceFrames));
+                        }
+                        segments.offer(new CapturedSegment(
+                            Arrays.copyOf(phraseBuffer, endSample), voicedSamplesInPhrase, live));
                         committedAnySegment = true;
+                    } else if (live != null) {
+                        live.cancel();
                     }
-                    inSpeech = false;
+                    boolean stillTalking = bufferFull && silenceFrames < 3;
+                    voicedSamplesInPhrase = 0;
                     consecutiveVoice = 0;
-                    silenceFrames = 0;
                     phraseLen = 0;
-                    preRollFilled = 0;
+                    // Only silent frames may seed the next phrase's lead-in (no duplicated words).
+                    preRollFilled = Math.min(silenceFrames, PRE_ROLL_FRAMES);
+                    silenceFrames = 0;
+                    if (stillTalking) {
+                        // Hard cap hit mid-word: continue seamlessly into a new phrase.
+                        inSpeech = true;
+                        preRollFilled = 0;
+                        lastVoiceEndInPhrase = 0;
+                        if (useLiveGooglePipe && online.isReadyToTry()) {
+                            activeLive[0] = openLive(session, liveContext, listener);
+                        }
+                    } else {
+                        inSpeech = false;
+                    }
                 }
             }
         }
@@ -570,15 +889,36 @@ final class OfflineVoice {
             // Trim final 40 ms if user tapped the screen button to stop, avoiding tap click.
             int safeEnd = session.stopRequested ? Math.max(MIN_VALID_PHRASE_SAMPLES, phraseLen - FRAME * 2) : phraseLen;
             int endSample = Math.min(safeEnd, lastVoiceEndInPhrase + RETAINED_SILENCE_SAMPLES);
-            segments.offer(Arrays.copyOf(phraseBuffer, endSample));
+            Log.i("BurmeseDictation", "Phrase commit reason="
+                + (session.stopRequested ? "stopTapped" : "sessionEnd")
+                + " len=" + (phraseLen / (float) RATE) + "s voiced="
+                + (voicedSamplesInPhrase / (float) RATE) + "s silenceFrames=" + silenceFrames);
+            OnlineVoice.LiveSession live = activeLive[0];
+            activeLive[0] = null;
+            if (live != null) {
+                // Stop tapped mid-speech: stream up to ~520 ms of real-time silence so the last word
+                // is never clipped by EOF before Google finalizes.
+                live.finishInput(Math.max(8, 26 - silenceFrames));
+            }
+            segments.offer(new CapturedSegment(
+                Arrays.copyOf(phraseBuffer, endSample), voicedSamplesInPhrase, live));
         }
         if (session.stopRequested || !segments.isEmpty()) {
             post(session, () -> listener.onProcessing(processingLabelFor(activeEngineHint())));
         }
     }
 
+    private OnlineVoice.LiveSession openLive(Session session, DictationContext liveContext, Listener listener) {
+        return online.startLiveSession("my-MM", liveContext, partial -> {
+            if (!session.cancelled) {
+                listener.onPartialText(MixedSpeechFixer.fix(partial));
+            }
+        });
+    }
+
     private static int processingLabelFor(EngineMode mode) {
         switch (mode) {
+            case GEMINI_ONLINE: return R.string.voice_processing_gemini;
             case GOOGLE_ONLINE: return R.string.voice_processing_google;
             case RAJ_OFFLINE: return R.string.voice_processing_raj;
             default: return R.string.voice_processing_nara;

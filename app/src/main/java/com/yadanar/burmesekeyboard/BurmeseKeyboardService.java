@@ -51,6 +51,7 @@ public final class BurmeseKeyboardService extends InputMethodService
     private int processingMessage;
     private long ignoreSelectionUntil;
     private boolean sessionCommittedSegment;
+    private boolean voiceComposing;
 
     @Override
     public void onCreate() {
@@ -151,6 +152,7 @@ public final class BurmeseKeyboardService extends InputMethodService
         super.onUpdateSelection(oldStart, oldEnd, newStart, newEnd, candidatesStart, candidatesEnd);
         if (session != null && oldStart >= 0
                 && SystemClock.uptimeMillis() > ignoreSelectionUntil
+                && !(voiceComposing && candidatesStart >= 0 && candidatesEnd >= candidatesStart)
                 && (oldStart != newStart || oldEnd != newEnd)) {
             cancelVoice();
         }
@@ -448,12 +450,37 @@ public final class BurmeseKeyboardService extends InputMethodService
             }
 
             @Override
+            public void onPartialText(String text) {
+                InputConnection editor = getCurrentInputConnection();
+                if (session == null || !inputVisible || editor == null || password
+                        || text == null || text.isEmpty()) {
+                    return;
+                }
+                ignoreSelectionUntil = SystemClock.uptimeMillis() + 700;
+                String shown;
+                if (!voiceComposing) {
+                    shown = formatSegmentForEditor(editor, text, sessionCommittedSegment);
+                    composingHasLeadingSpace = shown.length() > text.length();
+                } else {
+                    // Keep the leading space chosen when composing started.
+                    shown = composingHasLeadingSpace ? " " + text : text;
+                }
+                if (editor.setComposingText(shown, 1)) {
+                    voiceComposing = true;
+                }
+            }
+
+            @Override
             public void onSegmentText(String text) {
                 InputConnection editor = getCurrentInputConnection();
                 if (inputVisible && editor != null && !password) {
+                    ignoreSelectionUntil = SystemClock.uptimeMillis() + 700;
+                    editor.beginBatchEdit();
+                    clearVoiceComposing(editor);
                     String toCommit = formatSegmentForEditor(editor, text, sessionCommittedSegment);
-                    ignoreSelectionUntil = SystemClock.uptimeMillis() + 500;
-                    if (editor.commitText(toCommit, 1)) {
+                    boolean ok = editor.commitText(toCommit, 1);
+                    editor.endBatchEdit();
+                    if (ok) {
                         sessionCommittedSegment = true;
                     } else {
                         showMessage(R.string.voice_failed);
@@ -472,6 +499,7 @@ public final class BurmeseKeyboardService extends InputMethodService
 
             @Override
             public void onFinished(boolean producedText) {
+                clearVoiceComposing(getCurrentInputConnection());
                 session = null;
                 processingMessage = 0;
                 voiceState = KeyboardView.Voice.IDLE;
@@ -480,6 +508,7 @@ public final class BurmeseKeyboardService extends InputMethodService
 
             @Override
             public void onError(int error) {
+                clearVoiceComposing(getCurrentInputConnection());
                 session = null;
                 processingMessage = 0;
                 voiceState = KeyboardView.Voice.IDLE;
@@ -487,6 +516,22 @@ public final class BurmeseKeyboardService extends InputMethodService
             }
         });
         renderVoice();
+    }
+
+    private boolean composingHasLeadingSpace;
+
+    /** Removes any underlined live voice preview so final text can be committed in its place. */
+    private void clearVoiceComposing(InputConnection editor) {
+        if (!voiceComposing) {
+            return;
+        }
+        voiceComposing = false;
+        composingHasLeadingSpace = false;
+        if (editor != null) {
+            ignoreSelectionUntil = SystemClock.uptimeMillis() + 700;
+            editor.setComposingText("", 1);
+            editor.finishComposingText();
+        }
     }
 
     private static String formatSegmentForEditor(InputConnection editor, String text,
@@ -556,6 +601,7 @@ public final class BurmeseKeyboardService extends InputMethodService
             session.cancel();
             session = null;
         }
+        clearVoiceComposing(getCurrentInputConnection());
         voiceState = KeyboardView.Voice.IDLE;
         renderVoice();
     }
@@ -661,7 +707,8 @@ public final class BurmeseKeyboardService extends InputMethodService
             ? voice.activeEngineHint() : OfflineVoice.EngineMode.NARA_OFFLINE;
         switch (voiceState) {
             case LISTENING:
-                label = mode == OfflineVoice.EngineMode.GOOGLE_ONLINE ? R.string.voice_listening_google
+                label = mode == OfflineVoice.EngineMode.GEMINI_ONLINE ? R.string.voice_listening_gemini
+                    : mode == OfflineVoice.EngineMode.GOOGLE_ONLINE ? R.string.voice_listening_google
                     : mode == OfflineVoice.EngineMode.RAJ_OFFLINE ? R.string.voice_listening_raj
                     : R.string.voice_listening_nara;
                 break;
@@ -679,16 +726,19 @@ public final class BurmeseKeyboardService extends InputMethodService
     private static int idleEngineStatusLabel(KeyboardView.Layout lang, BurmeseComposer.Mode keymap,
                                              OfflineVoice.EngineMode mode) {
         if (lang != KeyboardView.Layout.BURMESE) {
-            return mode == OfflineVoice.EngineMode.GOOGLE_ONLINE ? R.string.english_status_online
+            return mode == OfflineVoice.EngineMode.GEMINI_ONLINE ? R.string.english_status_gemini
+                : mode == OfflineVoice.EngineMode.GOOGLE_ONLINE ? R.string.english_status_online
                 : mode == OfflineVoice.EngineMode.RAJ_OFFLINE ? R.string.english_status_raj
                 : R.string.english_status_nara;
         }
         if (keymap == BurmeseComposer.Mode.ZAWCODE) {
-            return mode == OfflineVoice.EngineMode.GOOGLE_ONLINE ? R.string.keyboard_status_zawcode_online
+            return mode == OfflineVoice.EngineMode.GEMINI_ONLINE ? R.string.keyboard_status_zawcode_gemini
+                : mode == OfflineVoice.EngineMode.GOOGLE_ONLINE ? R.string.keyboard_status_zawcode_online
                 : mode == OfflineVoice.EngineMode.RAJ_OFFLINE ? R.string.keyboard_status_zawcode_raj
                 : R.string.keyboard_status_zawcode_nara;
         }
-        return mode == OfflineVoice.EngineMode.GOOGLE_ONLINE ? R.string.keyboard_status_unicode_online
+        return mode == OfflineVoice.EngineMode.GEMINI_ONLINE ? R.string.keyboard_status_unicode_gemini
+            : mode == OfflineVoice.EngineMode.GOOGLE_ONLINE ? R.string.keyboard_status_unicode_online
             : mode == OfflineVoice.EngineMode.RAJ_OFFLINE ? R.string.keyboard_status_unicode_raj
             : R.string.keyboard_status_unicode_nara;
     }
