@@ -48,6 +48,7 @@ public final class BurmeseKeyboardService extends InputMethodService
     private boolean password;
     private boolean inputVisible;
     private int message;
+    private int processingMessage;
     private long ignoreSelectionUntil;
     private boolean sessionCommittedSegment;
 
@@ -59,6 +60,7 @@ public final class BurmeseKeyboardService extends InputMethodService
         burmeseMode = "zawcode".equals(savedKeymap)
             ? BurmeseComposer.Mode.ZAWCODE : BurmeseComposer.Mode.UNICODE;
         voice = new OfflineVoice(this);
+        voice.registerNetworkListener(this::renderVoice);
         new Thread(() -> {
             voice.getPolisher();
             try {
@@ -432,6 +434,7 @@ public final class BurmeseKeyboardService extends InputMethodService
 
         main.removeCallbacks(clearMessage);
         message = 0;
+        processingMessage = 0;
         sessionCommittedSegment = false;
         voiceState = KeyboardView.Voice.LISTENING;
         DictationContext context = readDictationContext(target)
@@ -459,8 +462,9 @@ public final class BurmeseKeyboardService extends InputMethodService
             }
 
             @Override
-            public void onProcessing() {
+            public void onProcessing(int engineMessage) {
                 if (session != null) {
+                    processingMessage = engineMessage;
                     voiceState = KeyboardView.Voice.PROCESSING;
                     renderVoice();
                 }
@@ -469,6 +473,7 @@ public final class BurmeseKeyboardService extends InputMethodService
             @Override
             public void onFinished(boolean producedText) {
                 session = null;
+                processingMessage = 0;
                 voiceState = KeyboardView.Voice.IDLE;
                 renderVoice();
             }
@@ -476,6 +481,7 @@ public final class BurmeseKeyboardService extends InputMethodService
             @Override
             public void onError(int error) {
                 session = null;
+                processingMessage = 0;
                 voiceState = KeyboardView.Voice.IDLE;
                 showMessage(error);
             }
@@ -545,6 +551,7 @@ public final class BurmeseKeyboardService extends InputMethodService
     public void cancelVoice() {
         main.removeCallbacks(clearMessage);
         message = 0;
+        processingMessage = 0;
         if (session != null) {
             session.cancel();
             session = null;
@@ -650,18 +657,40 @@ public final class BurmeseKeyboardService extends InputMethodService
         }
 
         int label;
+        OfflineVoice.EngineMode mode = voice != null
+            ? voice.activeEngineHint() : OfflineVoice.EngineMode.NARA_OFFLINE;
         switch (voiceState) {
-            case LISTENING: label = R.string.voice_listening; break;
-            case PROCESSING: label = R.string.voice_processing; break;
+            case LISTENING:
+                label = mode == OfflineVoice.EngineMode.GOOGLE_ONLINE ? R.string.voice_listening_google
+                    : mode == OfflineVoice.EngineMode.RAJ_OFFLINE ? R.string.voice_listening_raj
+                    : R.string.voice_listening_nara;
+                break;
+            case PROCESSING:
+                label = processingMessage != 0 ? processingMessage : R.string.voice_processing;
+                break;
             default:
                 label = message != 0 ? message
                     : password ? R.string.voice_password
-                    : language == KeyboardView.Layout.BURMESE
-                        ? (burmeseMode == BurmeseComposer.Mode.ZAWCODE
-                            ? R.string.keyboard_status_zawcode : R.string.keyboard_status_unicode)
-                        : R.string.english_status;
+                    : idleEngineStatusLabel(language, burmeseMode, mode);
         }
         keyboard.showVoice(voiceState, label, !password);
+    }
+
+    private static int idleEngineStatusLabel(KeyboardView.Layout lang, BurmeseComposer.Mode keymap,
+                                             OfflineVoice.EngineMode mode) {
+        if (lang != KeyboardView.Layout.BURMESE) {
+            return mode == OfflineVoice.EngineMode.GOOGLE_ONLINE ? R.string.english_status_online
+                : mode == OfflineVoice.EngineMode.RAJ_OFFLINE ? R.string.english_status_raj
+                : R.string.english_status_nara;
+        }
+        if (keymap == BurmeseComposer.Mode.ZAWCODE) {
+            return mode == OfflineVoice.EngineMode.GOOGLE_ONLINE ? R.string.keyboard_status_zawcode_online
+                : mode == OfflineVoice.EngineMode.RAJ_OFFLINE ? R.string.keyboard_status_zawcode_raj
+                : R.string.keyboard_status_zawcode_nara;
+        }
+        return mode == OfflineVoice.EngineMode.GOOGLE_ONLINE ? R.string.keyboard_status_unicode_online
+            : mode == OfflineVoice.EngineMode.RAJ_OFFLINE ? R.string.keyboard_status_unicode_raj
+            : R.string.keyboard_status_unicode_nara;
     }
 
     private String editorActionLabel() {

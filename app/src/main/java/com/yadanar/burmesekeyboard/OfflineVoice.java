@@ -26,7 +26,7 @@ final class OfflineVoice {
     interface Listener {
         void onLevel(float level);
         void onSegmentText(String text);
-        void onProcessing();
+        void onProcessing(int engineMessage);
         void onFinished(boolean producedText);
         void onError(int message);
     }
@@ -116,6 +116,20 @@ final class OfflineVoice {
         this.online = new OnlineVoice(this.appContext);
     }
 
+    enum EngineMode { GOOGLE_ONLINE, RAJ_OFFLINE, NARA_OFFLINE }
+
+    EngineMode activeEngineHint() {
+        if (online.isReadyToTry()) {
+            return EngineMode.GOOGLE_ONLINE;
+        }
+        return RajSpeech.isCpuSupported() && RajAssets.findReadyDirectory(appContext) != null
+            ? EngineMode.RAJ_OFFLINE : EngineMode.NARA_OFFLINE;
+    }
+
+    void registerNetworkListener(Runnable onChanged) {
+        online.registerNetworkListener(onChanged);
+    }
+
     void warmUp() {
         online.probeSupportAsync();
         main.removeCallbacks(releaseIdleModel);
@@ -123,11 +137,15 @@ final class OfflineVoice {
             worker.execute(() -> {
                 try {
                     ensurePolisher();
-                    File rajDir = RajSpeech.isCpuSupported() ? RajAssets.findReadyDirectory(appContext) : null;
-                    if (rajDir != null) {
-                        ensureRaj(rajDir);
-                    } else {
-                        ensureModel();
+                    // Keep heavyweight local models unloaded while Google online voice is active;
+                    // pre-warm Raj/Nara immediately when offline so local dictation is instant.
+                    if (!online.isReadyToTry()) {
+                        File rajDir = RajSpeech.isCpuSupported() ? RajAssets.findReadyDirectory(appContext) : null;
+                        if (rajDir != null) {
+                            ensureRaj(rajDir);
+                        } else {
+                            ensureModel();
+                        }
                     }
                 } catch (IOException | JSONException | OrtException | RuntimeException | LinkageError error) {
                     Log.w("BurmeseDictation", "Warm-up skipped", error);
@@ -181,6 +199,7 @@ final class OfflineVoice {
     }
 
     void close() {
+        online.unregisterNetworkListener();
         main.removeCallbacks(releaseIdleModel);
         worker.execute(this::unloadModel);
         worker.shutdown();
@@ -237,11 +256,25 @@ final class OfflineVoice {
             }
             sawAnySegment = true;
             if (session.stopRequested) {
-                post(session, listener::onProcessing);
+                post(session, () -> listener.onProcessing(processingLabelFor(activeEngineHint())));
             }
             String text = null;
+            // 1. Online: use Google SpeechRecognizer first for low-latency cloud transcription.
+            if (!session.cancelled && online.isReadyToTry()) {
+                post(session, () -> listener.onProcessing(R.string.voice_processing_google));
+                String onlineRaw = online.transcribeSegment(audio, rollingContext, () -> session.cancelled);
+                if (onlineRaw != null && !session.cancelled) {
+                    String polished = polisher.polish(onlineRaw, rollingContext).trim();
+                    if (hasRecognizedText(polished)) {
+                        text = polished;
+                        Log.i("BurmeseDictation", "Voice route: Google Online");
+                    }
+                }
+            }
+            // 2. Offline or Google empty/error fallback: local Raj-0.6B LLM when downloaded.
             File rajDir = RajSpeech.isCpuSupported() ? RajAssets.findReadyDirectory(appContext) : null;
-            if (rajDir != null && !session.cancelled) {
+            if (!hasRecognizedText(text) && rajDir != null && !session.cancelled) {
+                post(session, () -> listener.onProcessing(R.string.voice_processing_raj));
                 try {
                     ensureRaj(rajDir);
                     RajSpeech.CancelToken token = session.beginRajInference();
@@ -250,22 +283,19 @@ final class OfflineVoice {
                             String rawRaj = raj.transcribe(audio, token);
                             if (hasRecognizedText(rawRaj) && !session.cancelled) {
                                 text = polisher.polish(rawRaj, rollingContext).trim();
+                                Log.i("BurmeseDictation", "Voice route: Raj Offline LLM");
                             }
                         } finally {
                             session.endRajInference();
                         }
                     }
                 } catch (IOException | RuntimeException | LinkageError error) {
-                    Log.w("BurmeseDictation", "Raj inference fallback to Nara/Online", error);
+                    Log.w("BurmeseDictation", "Raj inference fallback to Nara", error);
                 }
             }
-            if (!hasRecognizedText(text) && !session.cancelled && online.isReadyToTry()) {
-                String onlineRaw = online.transcribeSegment(audio, rollingContext, () -> session.cancelled);
-                if (onlineRaw != null && !session.cancelled) {
-                    text = polisher.polish(onlineRaw, rollingContext).trim();
-                }
-            }
+            // 3. Final offline fallback: bundled Nara SAR ONNX.
             if (!hasRecognizedText(text) && !session.cancelled) {
+                post(session, () -> listener.onProcessing(R.string.voice_processing_nara));
                 ensureModel();
                 OrtSession.RunOptions options = session.beginInference();
                 if (options == null) {
@@ -273,6 +303,9 @@ final class OfflineVoice {
                 }
                 try {
                     text = model.transcribe(audio, rollingContext, options, () -> session.cancelled).trim();
+                    if (hasRecognizedText(text)) {
+                        Log.i("BurmeseDictation", "Voice route: Nara Offline SAR");
+                    }
                 } finally {
                     session.endInference();
                 }
@@ -528,7 +561,15 @@ final class OfflineVoice {
             segments.offer(Arrays.copyOf(phraseBuffer, endSample));
         }
         if (session.stopRequested || !segments.isEmpty()) {
-            post(session, listener::onProcessing);
+            post(session, () -> listener.onProcessing(processingLabelFor(activeEngineHint())));
+        }
+    }
+
+    private static int processingLabelFor(EngineMode mode) {
+        switch (mode) {
+            case GOOGLE_ONLINE: return R.string.voice_processing_google;
+            case RAJ_OFFLINE: return R.string.voice_processing_raj;
+            default: return R.string.voice_processing_nara;
         }
     }
 }

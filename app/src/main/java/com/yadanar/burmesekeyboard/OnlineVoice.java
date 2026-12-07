@@ -49,10 +49,57 @@ final class OnlineVoice {
     private final ComponentName preferredService;
     private volatile boolean pipeSupported = Build.VERSION.SDK_INT >= 33;
     private volatile boolean checkedSupport;
+    private ConnectivityManager.NetworkCallback networkCallback;
 
     OnlineVoice(Context context) {
         this.appContext = context.getApplicationContext();
         this.preferredService = resolvePreferredService(this.appContext);
+    }
+
+    synchronized void registerNetworkListener(Runnable onChanged) {
+        if (networkCallback != null || onChanged == null) {
+            return;
+        }
+        try {
+            ConnectivityManager cm = appContext.getSystemService(ConnectivityManager.class);
+            if (cm == null) {
+                return;
+            }
+            networkCallback = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network network) {
+                    main.post(onChanged);
+                }
+
+                @Override
+                public void onLost(Network network) {
+                    main.post(onChanged);
+                }
+
+                @Override
+                public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+                    main.post(onChanged);
+                }
+            };
+            cm.registerDefaultNetworkCallback(networkCallback);
+        } catch (RuntimeException ignored) {
+            networkCallback = null;
+        }
+    }
+
+    synchronized void unregisterNetworkListener() {
+        if (networkCallback == null) {
+            return;
+        }
+        try {
+            ConnectivityManager cm = appContext.getSystemService(ConnectivityManager.class);
+            if (cm != null) {
+                cm.unregisterNetworkCallback(networkCallback);
+            }
+        } catch (RuntimeException ignored) {
+        } finally {
+            networkCallback = null;
+        }
     }
 
     void probeSupportAsync() {
@@ -115,16 +162,17 @@ final class OnlineVoice {
         }
         String primary = inferPreferredLocale(context);
         String secondary = "en-US".equals(primary) ? "my-MM" : "en-US";
+        boolean[] abortFallback = {false};
 
-        String result = recognizeWithLocale(primary, pcm, context, cancelled);
-        if (result == null && isReadyToTry() && !cancelled.getAsBoolean()) {
-            result = recognizeWithLocale(secondary, pcm, context, cancelled);
+        String result = recognizeWithLocale(primary, pcm, context, cancelled, abortFallback);
+        if (result == null && !abortFallback[0] && isReadyToTry() && !cancelled.getAsBoolean()) {
+            result = recognizeWithLocale(secondary, pcm, context, cancelled, new boolean[]{false});
         }
         return result;
     }
 
     private String recognizeWithLocale(String locale, short[] pcm, DictationContext context,
-                                       BooleanSupplier cancelled) {
+                                       BooleanSupplier cancelled, boolean[] abortSecondary) {
         ParcelFileDescriptor[] pipe;
         try {
             pipe = ParcelFileDescriptor.createPipe();
@@ -191,10 +239,17 @@ final class OnlineVoice {
                 public void onError(int error) {
                     Log.w(TAG, "OnlineVoice[" + locale + "] error=" + error
                         + " partial=" + partialResult.get());
-                    if (error == SpeechRecognizer.ERROR_AUDIO
+                    if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                        pipeSupported = false;
+                    }
+                    if (error == SpeechRecognizer.ERROR_NETWORK
+                            || error == SpeechRecognizer.ERROR_NETWORK_TIMEOUT
+                            || error == SpeechRecognizer.ERROR_SERVER
+                            || error == SpeechRecognizer.ERROR_SERVER_DISCONNECTED
+                            || error == SpeechRecognizer.ERROR_AUDIO
                             || error == SpeechRecognizer.ERROR_CLIENT
                             || error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
-                        pipeSupported = false;
+                        abortSecondary[0] = true;
                     }
                     if (bestResult.get() == null && partialResult.get() != null
                             && (error == SpeechRecognizer.ERROR_NO_MATCH
@@ -215,7 +270,7 @@ final class OnlineVoice {
                 recognizer.startListening(intent);
             } catch (RuntimeException error) {
                 Log.w(TAG, "OnlineVoice startListening failed", error);
-                pipeSupported = false;
+                abortSecondary[0] = true;
                 cleanupRecognizer(recognizer, readSide, activeRef);
                 done.countDown();
             }
