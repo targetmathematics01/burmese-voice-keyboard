@@ -23,7 +23,7 @@ All speech-to-text processing runs **100% offline on-device** via ONNX Runtime â
 
 ## Prebuilt APK
 
-Download the ready-to-install signed **`Burmese-Voice-Keyboard.apk`** directly from the [GitHub Releases](../../releases) page.
+[Download the latest signed Burmese Voice Keyboard APK](https://github.com/targetmathematics01/burmese-voice-keyboard/releases/latest/download/Burmese-Voice-Keyboard.apk). See [GitHub Releases](../../releases) for version history.
 
 ---
 
@@ -40,6 +40,18 @@ Download the ready-to-install signed **`Burmese-Voice-Keyboard.apk`** directly f
    ./build-apk.sh
    ```
    The signed APK is written to `build/Burmese-Voice-Keyboard.apk`.
+
+---
+
+## Publishing a Release
+
+Push the source tag that matches the signed APK's version and run the publisher with the APK and release notes.
+
+```bash
+bash publish-release.sh build/Burmese-Voice-Keyboard.apk release-notes.md
+```
+
+The publisher reads the APK version and uses this repository for each release.
 
 ---
 
