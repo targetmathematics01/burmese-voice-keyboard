@@ -277,7 +277,8 @@ final class OnlineVoice {
         });
 
         try {
-            long deadline = System.currentTimeMillis() + PIPE_TIMEOUT_MS;
+            long timeoutMs = Math.min(7_500L, PIPE_TIMEOUT_MS + (pcm.length * 350L) / SAMPLE_RATE);
+            long deadline = System.currentTimeMillis() + timeoutMs;
             while (System.currentTimeMillis() < deadline) {
                 if (cancelled.getAsBoolean()) {
                     main.post(() -> cleanupRecognizer(activeRef.get(), readSide, activeRef));

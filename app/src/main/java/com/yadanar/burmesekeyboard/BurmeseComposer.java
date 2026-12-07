@@ -217,13 +217,20 @@ final class BurmeseComposer {
             return sb.toString();
         }
 
-        // Convert ZawCode numeric/letter twins (၀/၇/၈ -> ဝ/ရ/ဂ) when followed by Burmese signs/asat.
+        // Convert ZawCode numeric/letter twins (၀/၇/၈ -> ဝ/ရ/ဂ) when followed by Burmese signs/asat,
+        // or [၀/၇/၈] + Consonant + ် (e.g. ၀ယ် -> ဝယ်, ၇င် -> ရင်, ၇က် -> ရက်).
         if (zawcode && len > 0 && isBurmeseSign(ch)) {
             char prev = cur.charAt(len - 1);
             char converted = convertZawcodeDigitLetter(prev);
             if (converted != prev) {
                 sb.setCharAt(len - 1, converted);
                 cur = sb.toString();
+            } else if (ch == '\u103A' && len >= 2 && isBaseConsonant(prev)) {
+                char convertedPrev2 = convertZawcodeDigitLetter(cur.charAt(len - 2));
+                if (convertedPrev2 != cur.charAt(len - 2)) {
+                    sb.setCharAt(len - 2, convertedPrev2);
+                    cur = sb.toString();
+                }
             }
         }
         // Special ၄ + င + ် + း -> ၎င်း

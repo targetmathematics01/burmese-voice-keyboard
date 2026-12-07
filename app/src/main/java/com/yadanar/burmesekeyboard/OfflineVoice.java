@@ -264,10 +264,15 @@ final class OfflineVoice {
                 post(session, () -> listener.onProcessing(R.string.voice_processing_google));
                 String onlineRaw = online.transcribeSegment(audio, rollingContext, () -> session.cancelled);
                 if (onlineRaw != null && !session.cancelled) {
-                    String polished = polisher.polish(onlineRaw, rollingContext).trim();
-                    if (hasRecognizedText(polished)) {
-                        text = polished;
-                        Log.i("BurmeseDictation", "Voice route: Google Online");
+                    if (onlineRaw.contains("***") && RajSpeech.isCpuSupported()
+                            && RajAssets.findReadyDirectory(appContext) != null) {
+                        Log.i("BurmeseDictation", "OnlineVoice masked word detected, routing to Raj AI");
+                    } else {
+                        String polished = polisher.polish(onlineRaw, rollingContext).trim();
+                        if (hasRecognizedText(polished)) {
+                            text = polished;
+                            Log.i("BurmeseDictation", "Voice route: Google Online");
+                        }
                     }
                 }
             }
