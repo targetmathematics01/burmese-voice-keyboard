@@ -259,14 +259,22 @@ final class OfflineVoice {
                 post(session, () -> listener.onProcessing(processingLabelFor(activeEngineHint())));
             }
             String text = null;
+            File rajDir = RajSpeech.isCpuSupported() ? RajAssets.findReadyDirectory(appContext) : null;
+            boolean hasRaj = rajDir != null;
             // 1. Online: use Google SpeechRecognizer first for low-latency cloud transcription.
             if (!session.cancelled && online.isReadyToTry()) {
                 post(session, () -> listener.onProcessing(R.string.voice_processing_google));
-                String onlineRaw = online.transcribeSegment(audio, rollingContext, () -> session.cancelled);
+                boolean allowEnglishFallback = !rollingContext.burmeseKeyboard;
+                String onlineRaw = online.transcribeSegment(
+                    audio, rollingContext, allowEnglishFallback, () -> session.cancelled);
                 if (onlineRaw != null && !session.cancelled) {
-                    if (onlineRaw.contains("***") && RajSpeech.isCpuSupported()
-                            && RajAssets.findReadyDirectory(appContext) != null) {
+                    if (onlineRaw.contains("***") && hasRaj) {
                         Log.i("BurmeseDictation", "OnlineVoice masked word detected, routing to Raj AI");
+                    } else if (hasRaj && rollingContext.burmeseKeyboard
+                            && !OnlineVoice.containsBurmeseScript(onlineRaw)) {
+                        Log.i("BurmeseDictation",
+                            "OnlineVoice returned non-Burmese text on Burmese layout ("
+                            + onlineRaw + "), routing to bilingual Raj AI");
                     } else {
                         String polished = polisher.polish(onlineRaw, rollingContext).trim();
                         if (hasRecognizedText(polished)) {
@@ -276,9 +284,8 @@ final class OfflineVoice {
                     }
                 }
             }
-            // 2. Offline or Google empty/error fallback: local Raj-0.6B LLM when downloaded.
-            File rajDir = RajSpeech.isCpuSupported() ? RajAssets.findReadyDirectory(appContext) : null;
-            if (!hasRecognizedText(text) && rajDir != null && !session.cancelled) {
+            // 2. Offline, code-switched fallback, or Google empty/error fallback: local Raj-0.6B LLM.
+            if (!hasRecognizedText(text) && hasRaj && !session.cancelled) {
                 post(session, () -> listener.onProcessing(R.string.voice_processing_raj));
                 try {
                     ensureRaj(rajDir);
