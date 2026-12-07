@@ -153,20 +153,19 @@ final class OnlineVoice {
 
     /**
      * Streams a pre-captured speech segment to Android SpeechRecognizer.
-     * Automatically tries primary locale then alternate locale ("en-US" <-> "my-MM") if the
-     * first locale returns an empty transcript, with zero user toggles.
+     * Always tries Burmese ("my-MM") first so switching to the EN key layout never causes
+     * en-US to hallucinate English words for spoken Burmese; auto-retries "en-US" only when
+     * "my-MM" returns no match/empty.
      */
     String transcribeSegment(short[] pcm, DictationContext context, BooleanSupplier cancelled) {
         if (!isReadyToTry() || pcm == null || pcm.length == 0 || cancelled.getAsBoolean()) {
             return null;
         }
-        String primary = inferPreferredLocale(context);
-        String secondary = "en-US".equals(primary) ? "my-MM" : "en-US";
         boolean[] abortFallback = {false};
 
-        String result = recognizeWithLocale(primary, pcm, context, cancelled, abortFallback);
+        String result = recognizeWithLocale("my-MM", pcm, context, cancelled, abortFallback);
         if (result == null && !abortFallback[0] && isReadyToTry() && !cancelled.getAsBoolean()) {
-            result = recognizeWithLocale(secondary, pcm, context, cancelled, new boolean[]{false});
+            result = recognizeWithLocale("en-US", pcm, context, cancelled, new boolean[]{false});
         }
         return result;
     }
@@ -319,18 +318,6 @@ final class OnlineVoice {
             }
         }
         return intent;
-    }
-
-    private static String inferPreferredLocale(DictationContext context) {
-        if (context == null || context.burmeseKeyboard) {
-            return "my-MM";
-        }
-        for (int i = 0; i < context.rawBefore.length(); i++) {
-            if (NaraSyllables.isBurmeseScript(context.rawBefore.charAt(i))) {
-                return "my-MM";
-            }
-        }
-        return "en-US";
     }
 
     private static ArrayList<String> buildBiasingStrings(DictationContext context) {
