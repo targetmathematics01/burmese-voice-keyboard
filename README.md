@@ -29,13 +29,19 @@ All speech-to-text processing runs **100% offline on-device** via ONNX Runtime â
 
 ## Building from Source
 
-1. Download `Burmese-Voice-Keyboard.apk` from [Releases](../../releases) and extract its Nara SAR model assets if they are missing.
+1. Download `Burmese-Voice-Keyboard.apk` from [Releases](../../releases) and extract its Nara SAR model assets into the install-time asset pack if they are missing:
    ```bash
-   unzip -p Burmese-Voice-Keyboard.apk assets/nara/acoustic.onnx > app/src/main/assets/nara/acoustic.onnx
-   unzip -p Burmese-Voice-Keyboard.apk assets/nara/language.lm > app/src/main/assets/nara/language.lm
+   mkdir -p nara_pack/src/main/assets/nara
+   unzip -p Burmese-Voice-Keyboard.apk assets/nara/acoustic.onnx > nara_pack/src/main/assets/nara/acoustic.onnx
+   unzip -p Burmese-Voice-Keyboard.apk assets/nara/language.lm > nara_pack/src/main/assets/nara/language.lm
    ```
 2. Ensure Android SDK Platform `35`, Build Tools `36.0.0`, and JDK 11+ are installed (`ANDROID_HOME` and `JAVA_HOME`).
-3. Build the signed APK:
+3. Build a **Google Play Android App Bundle (`.aab`)** with `:app` + `install-time` `:nara_pack`:
+   ```bash
+   ./build-aab.sh
+   ```
+   The bundle is written to `build/Burmese-Voice-Keyboard.aab` (or open in Android Studio and run `./gradlew :app:bundleRelease`).
+4. Or build a **standalone signed APK** for direct sideloading / GitHub Releases:
    ```bash
    ./build-apk.sh
    ```

@@ -20,6 +20,7 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -33,8 +34,14 @@ public final class SetupActivity extends Activity {
     private EditText practice;
     private TextView rajChip;
     private TextView aiChip;
+    private TextView updateChip;
     private volatile boolean rajDownloading;
     private final AtomicBoolean rajCancel = new AtomicBoolean(false);
+    private volatile boolean updateChecking;
+    private volatile boolean updateDownloading;
+    private volatile AppUpdater.ReleaseInfo latestUpdateInfo;
+    private File pendingInstallApk;
+    private final AtomicBoolean updateCancel = new AtomicBoolean(false);
 
     @Override
     protected void onCreate(Bundle state) {
@@ -74,43 +81,46 @@ public final class SetupActivity extends Activity {
         header.addView(titleCol, new LinearLayout.LayoutParams(
             0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
-        TextView title = Ui.label(this, getString(R.string.app_name), 16, Ui.INK, true);
+        TextView title = Ui.label(this, getString(R.string.app_name), 15, Ui.INK, true);
         title.setSingleLine(true);
+        title.setEllipsize(android.text.TextUtils.TruncateAt.END);
         titleCol.addView(title, new LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
-
-        TextView dev = Ui.label(this, " · " + getString(R.string.developer_name), 11, Ui.MUTED, false);
-        dev.setSingleLine(true);
-        titleCol.addView(dev, new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         TextView picker = Ui.label(this, "⌨", 15, Ui.INK, false);
         picker.setContentDescription(getString(R.string.keyboard_picker));
         Ui.action(picker, Ui.CONTROL, 7, 0,
             () -> getSystemService(InputMethodManager.class).showInputMethodPicker());
-        LinearLayout.LayoutParams pickerParams = new LinearLayout.LayoutParams(dp(32), dp(28));
-        pickerParams.rightMargin = dp(6);
+        LinearLayout.LayoutParams pickerParams = new LinearLayout.LayoutParams(dp(30), dp(28));
+        pickerParams.rightMargin = dp(5);
         header.addView(picker, pickerParams);
 
         if (RajSpeech.isCpuSupported()) {
-            rajChip = Ui.label(this, "", 11, Ui.INK, true);
+            rajChip = Ui.label(this, "", 10, Ui.INK, true);
             Ui.action(rajChip, Ui.CONTROL, 7, 0, this::onRajChipClicked);
-            LinearLayout.LayoutParams rajParams = new LinearLayout.LayoutParams(dp(64), dp(28));
-            rajParams.rightMargin = dp(6);
+            LinearLayout.LayoutParams rajParams = new LinearLayout.LayoutParams(dp(56), dp(28));
+            rajParams.rightMargin = dp(5);
             header.addView(rajChip, rajParams);
             refreshRajChip();
         }
 
-        aiChip = Ui.label(this, "", 11, Ui.INK, true);
+        aiChip = Ui.label(this, "", 10, Ui.INK, true);
         Ui.action(aiChip, Ui.CONTROL, 7, 0, this::onAiChipClicked);
-        LinearLayout.LayoutParams aiParams = new LinearLayout.LayoutParams(dp(48), dp(28));
-        aiParams.rightMargin = dp(6);
+        LinearLayout.LayoutParams aiParams = new LinearLayout.LayoutParams(dp(44), dp(28));
+        aiParams.rightMargin = dp(5);
         header.addView(aiChip, aiParams);
         refreshAiChip();
 
-        TextView licenses = Ui.label(this, getString(R.string.setup_licenses), 11, Ui.MUTED, true);
+        updateChip = Ui.label(this, getString(R.string.update_btn), 10, Ui.INK, true);
+        Ui.action(updateChip, Ui.CONTROL, 7, 0, this::onUpdateChipClicked);
+        LinearLayout.LayoutParams updateParams = new LinearLayout.LayoutParams(dp(58), dp(28));
+        updateParams.rightMargin = dp(5);
+        header.addView(updateChip, updateParams);
+        refreshUpdateChip();
+
+        TextView licenses = Ui.label(this, getString(R.string.setup_licenses), 10, Ui.MUTED, true);
         Ui.action(licenses, Ui.CONTROL, 7, 0, this::showLicenses);
-        header.addView(licenses, new LinearLayout.LayoutParams(dp(58), dp(28)));
+        header.addView(licenses, new LinearLayout.LayoutParams(dp(52), dp(28)));
 
         // Full-height input box stretched all the way down flush to the top of the keyboard
         practice = new EditText(this);
@@ -165,6 +175,9 @@ public final class SetupActivity extends Activity {
             practice.post(() -> requestMicrophone(true));
         } else {
             practice.requestFocus();
+            if (initialLaunch) {
+                checkForUpdates(false);
+            }
             if (initialLaunch
                     && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
                     && !getPreferences(MODE_PRIVATE).getBoolean("mic_asked", false)) {
@@ -195,12 +208,186 @@ public final class SetupActivity extends Activity {
     protected void onResume() {
         super.onResume();
         refreshRajChip();
+        refreshUpdateChip();
+        if (pendingInstallApk != null && pendingInstallApk.isFile()
+                && getPackageManager().canRequestPackageInstalls()) {
+            File apk = pendingInstallApk;
+            pendingInstallApk = null;
+            launchApkInstaller(apk);
+        }
     }
 
     @Override
     protected void onDestroy() {
         rajCancel.set(true);
+        updateCancel.set(true);
         super.onDestroy();
+    }
+
+    private void refreshUpdateChip() {
+        if (updateChip == null || updateDownloading || updateChecking) {
+            return;
+        }
+        AppUpdater.ReleaseInfo info = latestUpdateInfo;
+        boolean hasNew = info != null && info.newer;
+        updateChip.setText(hasNew ? R.string.update_new_btn : R.string.update_btn);
+        updateChip.setTextColor(hasNew ? Ui.DARK : Ui.INK);
+        updateChip.setBackground(Ui.shape(this, hasNew ? Ui.ACTIVE : Ui.CONTROL, 7, 0));
+    }
+
+    private void onUpdateChipClicked() {
+        if (updateDownloading) {
+            updateCancel.set(true);
+            updateDownloading = false;
+            refreshUpdateChip();
+            return;
+        }
+        if (updateChecking) {
+            return;
+        }
+        checkForUpdates(true);
+    }
+
+    private void checkForUpdates(boolean manual) {
+        if (updateChecking || updateDownloading) {
+            return;
+        }
+        updateChecking = true;
+        if (manual && updateChip != null) {
+            updateChip.setText("…");
+        }
+        new Thread(() -> {
+            try {
+                AppUpdater.ReleaseInfo info = AppUpdater.checkLatest(this);
+                latestUpdateInfo = info;
+                runOnUiThread(() -> {
+                    updateChecking = false;
+                    refreshUpdateChip();
+                    if (isFinishing() || isDestroyed()) {
+                        return;
+                    }
+                    if (info.newer) {
+                        showUpdateAvailableDialog(info);
+                    } else if (manual) {
+                        String cur = AppUpdater.installedVersionName(this);
+                        new AlertDialog.Builder(this)
+                            .setTitle(R.string.update_up_to_date_title)
+                            .setMessage(getString(R.string.update_up_to_date_body, cur))
+                            .setPositiveButton(android.R.string.ok, null)
+                            .show();
+                    }
+                });
+            } catch (IOException error) {
+                runOnUiThread(() -> {
+                    updateChecking = false;
+                    refreshUpdateChip();
+                    if (manual && !isFinishing() && !isDestroyed()) {
+                        new AlertDialog.Builder(this)
+                            .setTitle(R.string.update_failed_title)
+                            .setMessage(error.getMessage())
+                            .setPositiveButton(android.R.string.ok, null)
+                            .show();
+                    }
+                });
+            }
+        }, "GitHubUpdateCheck").start();
+    }
+
+    private void showUpdateAvailableDialog(AppUpdater.ReleaseInfo info) {
+        File cached = AppUpdater.cachedApkFor(this, info);
+        StringBuilder msg = new StringBuilder();
+        String sizeLabel = AppUpdater.formatSizeMb(info.sizeBytes);
+        msg.append("လက်ရှိ ဗားရှင်း: v").append(AppUpdater.installedVersionName(this))
+           .append("\nဗားရှင်းအသစ်: v").append(info.version);
+        if (!sizeLabel.isEmpty()) {
+            msg.append(" (").append(sizeLabel).append(")");
+        }
+        if (info.notes != null && !info.notes.isEmpty()) {
+            msg.append("\n\n").append(info.notes);
+        }
+        new AlertDialog.Builder(this)
+            .setTitle(getString(R.string.update_available_title, "v" + info.version))
+            .setMessage(msg.toString())
+            .setPositiveButton(
+                cached != null ? R.string.update_ready_install_btn : R.string.update_install_btn,
+                (d, w) -> {
+                    if (cached != null) {
+                        installDownloadedApk(cached);
+                    } else {
+                        startUpdateDownload(info);
+                    }
+                })
+            .setNegativeButton(android.R.string.cancel, null)
+            .show();
+    }
+
+    private void startUpdateDownload(AppUpdater.ReleaseInfo info) {
+        updateCancel.set(false);
+        updateDownloading = true;
+        if (updateChip != null) {
+            updateChip.setText("0%");
+            updateChip.setTextColor(Ui.DARK);
+            updateChip.setBackground(Ui.shape(this, Ui.ACTIVE, 7, 0));
+        }
+        new Thread(() -> {
+            try {
+                File apk = AppUpdater.downloadApk(this, info, updateCancel::get, (done, total) -> {
+                    int pct = total > 0 ? (int) Math.min(100L, (done * 100L) / total) : 0;
+                    runOnUiThread(() -> {
+                        if (updateChip != null && updateDownloading) {
+                            updateChip.setText(pct + "%");
+                        }
+                    });
+                });
+                runOnUiThread(() -> {
+                    updateDownloading = false;
+                    refreshUpdateChip();
+                    if (!isFinishing() && !isDestroyed()) {
+                        installDownloadedApk(apk);
+                    }
+                });
+            } catch (IOException error) {
+                runOnUiThread(() -> {
+                    updateDownloading = false;
+                    refreshUpdateChip();
+                    if (!updateCancel.get() && !isFinishing() && !isDestroyed()) {
+                        new AlertDialog.Builder(this)
+                            .setTitle(R.string.update_failed_title)
+                            .setMessage(error.getMessage())
+                            .setPositiveButton(android.R.string.ok, null)
+                            .show();
+                    }
+                });
+            }
+        }, "GitHubApkDownload").start();
+    }
+
+    private void installDownloadedApk(File apkFile) {
+        if (!getPackageManager().canRequestPackageInstalls()) {
+            pendingInstallApk = apkFile;
+            new AlertDialog.Builder(this)
+                .setTitle(R.string.update_allow_install_title)
+                .setMessage(R.string.update_allow_install_body)
+                .setPositiveButton(android.R.string.ok, (d, w) -> startActivity(
+                    new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.fromParts("package", getPackageName(), null))))
+                .setNegativeButton(android.R.string.cancel, (d, w) -> pendingInstallApk = null)
+                .show();
+            return;
+        }
+        launchApkInstaller(apkFile);
+    }
+
+    private void launchApkInstaller(File apkFile) {
+        try {
+            startActivity(AppUpdater.createInstallIntent(apkFile));
+        } catch (RuntimeException error) {
+            new AlertDialog.Builder(this)
+                .setTitle(R.string.update_failed_title)
+                .setMessage(error.getMessage())
+                .setPositiveButton(android.R.string.ok, null)
+                .show();
+        }
     }
 
     private void refreshRajChip() {

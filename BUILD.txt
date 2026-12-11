@@ -1,18 +1,26 @@
 Burmese Voice Keyboard
 
-The Android source is in app/src/main. The APK includes the INT8 Nara SAR
-acoustic model, its language model and decoder metadata, and ONNX Runtime.
-Processing takes place on the phone. The app includes upstream notices.
+The Android source is in app/src/main. The Nara SAR offline speech model and
+decoder metadata live in the Play Asset Delivery install-time pack module at
+nara_pack/src/main/assets/nara. ONNX Runtime and Raj runtime native binaries live
+in third-party. Processing takes place on the phone and includes upstream notices.
 
-Open Terminal in this folder and run the build script.
+1. Build a standalone signed APK for GitHub Releases or direct sideloading:
 
     ./build-apk.sh
 
-The rebuilt APK appears at build/Burmese-Voice-Keyboard.apk.
+   The rebuilt APK appears at build/Burmese-Voice-Keyboard.apk.
 
-The script uses Android SDK platform 35, build tools 36.0.0, and Android
+2. Build a split Android App Bundle (base :app + install-time :nara_pack) for
+   Google Play Console:
+
+    ./build-aab.sh
+
+   The AAB appears at build/Burmese-Voice-Keyboard.aab (and can also be built
+   from Android Studio or via ./gradlew :app:bundleRelease). For Google Play
+   production signing, provide keystore.properties or ANDROID_KEYSTORE_* env
+   vars; otherwise build/signing.p12 is used for local testing.
+
+Both scripts use Android SDK platform 35, build tools 36.0.0, and Android
 Studio's bundled JDK. Set ANDROID_HOME and JAVA_HOME if they are installed
-elsewhere. ONNX Runtime for Android is vendored as an AAR in third-party.
-
-The local test signing key in build/signing.p12 is required to update the
-APK already installed on the phone. The build folder is Git-ignored.
+elsewhere. The build folder is Git-ignored.

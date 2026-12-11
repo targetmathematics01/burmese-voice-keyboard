@@ -1,5 +1,13 @@
 /build/
 /Burmese-Voice-Keyboard.apk
-/app/src/main/assets/nara/acoustic.onnx
-/app/src/main/assets/nara/language.lm
+/Burmese-Voice-Keyboard.aab
+/nara_pack/src/main/assets/nara/acoustic.onnx
+/nara_pack/src/main/assets/nara/language.lm
+/.gradle/
+/app/build/
+/nara_pack/build/
+/local.properties
+/keystore.properties
+*.jks
+*.keystore
 .DS_Store

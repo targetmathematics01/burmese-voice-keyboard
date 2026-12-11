@@ -48,6 +48,24 @@ final class BurmeseComposer {
         return 1;
     }
 
+    /**
+     * Returns how many trailing UTF-16 units of an unbound pre-base ြ guard (ZWNJ+ြ or ZWNJ+ြ+ေ)
+     * should be stripped before committing whitespace, ၊, ။, or newline so an accidental edge tap
+     * on ြ never leaves a stray ြ before punctuation or space.
+     */
+    static int trailingDanglingGuardLength(String beforeCursor) {
+        if (beforeCursor == null || beforeCursor.isEmpty()) {
+            return 0;
+        }
+        if (beforeCursor.endsWith(UNBOUND_RA_E)) {
+            return UNBOUND_RA_E.length();
+        }
+        if (beforeCursor.endsWith(UNBOUND_RA)) {
+            return UNBOUND_RA.length();
+        }
+        return 0;
+    }
+
     static Edit applyTap(Mode mode, String beforeCursor, String key) {
         if (key == null || key.isEmpty()) {
             return new Edit(0, "");
@@ -63,7 +81,7 @@ final class BurmeseComposer {
 
     private static String extractEditableTail(String before) {
         int end = before.length();
-        int minStart = Math.max(0, end - 16);
+        int minStart = Math.max(0, end - 24);
         int start = end;
         while (start > minStart) {
             char c = before.charAt(start - 1);
@@ -79,18 +97,66 @@ final class BurmeseComposer {
 
     private static String compose(Mode mode, String segment, String key) {
         boolean zawcode = mode == Mode.ZAWCODE;
-        StringBuilder sb = new StringBuilder(segment);
 
-        // Pre-base ေ:
-        // - In ZAWCODE, always holds visually with ZWNJ until the following consonant binds it.
-        // - In UNICODE, attaches immediately if preceded by an active consonant/medial cluster;
-        //   otherwise holds with ZWNJ for anyone who types ေ first.
-        if ("\u1031".equals(key)) {
-            if (zawcode && sb.toString().endsWith(UNBOUND_E)) {
-                sb.setLength(sb.length() - UNBOUND_E.length());
-                return appendZawcodeConsonant(sb, '\u1017');
+        if (KINZI.equals(key)) {
+            StringBuilder sb = new StringBuilder(segment);
+            return zawcode ? applyKinzi(sb) : sb.append(key).toString();
+        }
+        if ("\u104E\u1004\u103A\u1038".equals(key)) {
+            return segment + key;
+        }
+        // Subscript / patsint long-press key ("\u1039" + C):
+        // If there is no preceding consonant to stack onto, commit plain base consonant C
+        // instead of an orphaned dotted-circle virama.
+        if (key.length() == 2 && key.charAt(0) == '\u1039' && isBaseConsonant(key.charAt(1))) {
+            if (!hasStackablePrecedingConsonant(segment)) {
+                return composeSingle(mode, segment, key.charAt(1));
             }
-            if (zawcode && sb.toString().endsWith(UNBOUND_RA)) {
+            String afterVirama = composeSingle(mode, segment, '\u1039');
+            return composeSingle(mode, afterVirama, key.charAt(1));
+        }
+        if (key.length() > 1) {
+            String cur = segment;
+            for (int i = 0; i < key.length(); i++) {
+                cur = composeSingle(mode, cur, key.charAt(i));
+            }
+            return cur;
+        }
+        return composeSingle(mode, segment, key.charAt(0));
+    }
+
+    private static boolean hasStackablePrecedingConsonant(String segment) {
+        if (segment == null || segment.isEmpty()) {
+            return false;
+        }
+        int len = segment.length();
+        char last = segment.charAt(len - 1);
+        if (isBaseConsonant(last) || convertStandaloneZeroToWa(segment, len - 1)) {
+            return true;
+        }
+        // Also allow stacking onto C + ေ (e.g. သနေ + ္ဓ -> သန္ဓေ).
+        return last == '\u1031' && len >= 2 && isBaseConsonant(segment.charAt(len - 2));
+    }
+
+    private static String composeSingle(Mode mode, String segment, char ch) {
+        boolean zawcode = mode == Mode.ZAWCODE;
+        StringBuilder sb = new StringBuilder(segment);
+        promoteStandaloneZeroBeforeMyanmar(sb, ch, zawcode);
+        String cur = sb.toString();
+
+        // Pre-base ေ (\u1031):
+        if (ch == '\u1031') {
+            if (zawcode && cur.endsWith(UNBOUND_E)) {
+                sb.setLength(sb.length() - UNBOUND_E.length());
+                return appendConsonantBindingPrebase(sb, '\u1017', true);
+            }
+            if (cur.endsWith(UNBOUND_RA_E)) {
+                return cur;
+            }
+            if (!zawcode && cur.endsWith(UNBOUND_E)) {
+                return cur;
+            }
+            if (cur.endsWith(UNBOUND_RA)) {
                 sb.append('\u1031');
                 return sb.toString();
             }
@@ -98,61 +164,153 @@ final class BurmeseComposer {
                 sb.append('\u1031');
                 return sb.toString();
             }
+            // Prevent duplicate ေ on a cluster that already ends with ေ in Unicode mode
+            // unless typing a new syllable.
             sb.append(UNBOUND_E);
             return sb.toString();
         }
 
-        // Visual pre-base ြ in ZawCode (always waits for following consonant; ြ+ြ -> ဲ).
-        if (zawcode && "\u103C".equals(key)) {
-            if (sb.toString().endsWith(UNBOUND_RA)) {
-                sb.setLength(sb.length() - UNBOUND_RA.length());
-                return appendScalar(sb, '\u1032', true);
-            }
-            if (sb.toString().endsWith(UNBOUND_E)) {
-                sb.setLength(sb.length() - UNBOUND_E.length());
-                sb.append(UNBOUND_RA_E);
+        // Medial Ra ြ (\u103C):
+        // - In ZAWCODE: visual pre-base (ြ+ြ -> ဲ), EXCEPT if preceded by an open consonant
+        //   with no vowels yet when user types logical C + ြ? Wait: in ZawCode C1 + ြ + C2 expects
+        //   ြ to bind to C2, so ZawCode keeps UNBOUND_RA; in UNICODE, holds UNBOUND_RA whenever
+        //   there is no open consonant cluster to attach to (start of word, after UNBOUND_E, or
+        //   after a finished syllable that does not already carry ြ).
+        if (ch == '\u103C') {
+            if (zawcode) {
+                if (cur.endsWith(UNBOUND_RA)) {
+                    sb.setLength(sb.length() - UNBOUND_RA.length());
+                    return appendScalar(sb, '\u1032', true);
+                }
+                if (cur.endsWith(UNBOUND_E)) {
+                    sb.setLength(sb.length() - UNBOUND_E.length());
+                    sb.append(UNBOUND_RA_E);
+                    return sb.toString();
+                }
+                if (cur.endsWith(UNBOUND_RA_E)) {
+                    return cur;
+                }
+                sb.append(UNBOUND_RA);
                 return sb.toString();
+            } else {
+                if (cur.endsWith(UNBOUND_RA) || cur.endsWith(UNBOUND_RA_E)) {
+                    return cur;
+                }
+                if (cur.endsWith(UNBOUND_E)) {
+                    sb.setLength(sb.length() - UNBOUND_E.length());
+                    sb.append(UNBOUND_RA_E);
+                    return sb.toString();
+                }
+                // Bare orphan ြ or ေြ at segment start without base consonant
+                if ("\u103C".equals(cur)) {
+                    return UNBOUND_RA;
+                }
+                if ("\u1031\u103C".equals(cur) || "\u103C\u1031".equals(cur)) {
+                    return UNBOUND_RA_E;
+                }
+                int marksStart = findClusterMarksStart(cur);
+                if (marksStart < 0) {
+                    sb.append(UNBOUND_RA);
+                    return sb.toString();
+                }
+                // If current cluster already contains ြ (e.g. ပြ, ပြေ, ပြော), ignore duplicate/snagged ြ!
+                if (cur.indexOf('\u103C', marksStart) >= 0) {
+                    return cur;
+                }
+                // If previous syllable is already closed/completed (has vowel/tone/asat other than ေ or medials),
+                // hold ြ as UNBOUND_RA for the upcoming consonant (e.g. စကား + ြ + ပ + ေ + ာ -> စကားပြော).
+                if (isClusterClosedForPrebaseRa(cur, marksStart)) {
+                    sb.append(UNBOUND_RA);
+                    return sb.toString();
+                }
             }
-            sb.append(UNBOUND_RA);
-            return sb.toString();
         }
 
-        // Direct multi-codepoint keys (such as ုံ, ော, င်္, ဏ္ဍ, ၎င်း).
-        if (key.length() > 1) {
-            if (KINZI.equals(key)) {
-                return zawcode ? applyKinzi(sb) : sb.append(key).toString();
+        // Frozen Keyboard top-row ၀ (\u1040) typed as consonant Wa (\u101D) after pre-base ေ/ြ
+        // or immediately after Myanmar letters (not after Myanmar digits ၀-၉).
+        if (ch == '\u1040') {
+            if (cur.endsWith(UNBOUND_E) || cur.endsWith(UNBOUND_RA) || cur.endsWith(UNBOUND_RA_E)
+                    || shouldTreatIncomingZeroAsWa(cur)) {
+                return appendConsonantBindingPrebase(sb, '\u101D', zawcode);
             }
-            if (sb.toString().endsWith(UNBOUND_E) && isBaseConsonant(key.charAt(0))) {
-                sb.setLength(sb.length() - UNBOUND_E.length());
-                sb.append(key).append('\u1031');
-                return sb.toString();
-            }
-            if (zawcode && (sb.toString().endsWith(UNBOUND_RA_E) || sb.toString().endsWith(UNBOUND_RA))
-                    && isBaseConsonant(key.charAt(0))) {
-                boolean hadE = sb.toString().endsWith(UNBOUND_RA_E);
-                sb.setLength(sb.length() - (hadE ? UNBOUND_RA_E.length() : UNBOUND_RA.length()));
-                sb.append(key).append('\u103C');
-                if (hadE) sb.append('\u1031');
-                return sb.toString();
-            }
-            sb.append(key);
-            return sb.toString();
         }
 
-        char ch = key.charAt(0);
         if (zawcode && convertZawcodeDigitLetter(ch) != ch
-                && (sb.toString().endsWith(UNBOUND_E)
-                    || sb.toString().endsWith(UNBOUND_RA)
-                    || sb.toString().endsWith(UNBOUND_RA_E))) {
-            return appendZawcodeConsonant(sb, convertZawcodeDigitLetter(ch));
+                && (cur.endsWith(UNBOUND_E)
+                    || cur.endsWith(UNBOUND_RA)
+                    || cur.endsWith(UNBOUND_RA_E))) {
+            return appendConsonantBindingPrebase(sb, convertZawcodeDigitLetter(ch), true);
         }
-        if (zawcode && isBaseConsonant(ch)) {
-            return appendZawcodeConsonant(sb, ch);
+        if (isBaseConsonant(ch)) {
+            return appendConsonantBindingPrebase(sb, ch, zawcode);
         }
         return appendScalar(sb, ch, zawcode);
     }
 
-    private static String appendZawcodeConsonant(StringBuilder sb, char cons) {
+    /**
+     * On Frozen Keyboard's 5-row layout, top-right '၀' (\u1040) doubles as consonant 'ဝ' (\u101D).
+     * Keep '၀' as digit zero when standalone or preceded by Myanmar digits (၁၀, ၁၀၀, ၂၀၂၆),
+     * and promote a standalone '၀' to 'ဝ' when followed by Myanmar letters/marks (ဝါ, ဝေ, ဝင်, ဝတ္ထု)
+     * or when typed right after a Myanmar syllable (ဘဝ, သတ္တဝါ).
+     */
+    private static boolean convertStandaloneZeroToWa(String s, int zeroIdx) {
+        if (zeroIdx < 0 || zeroIdx >= s.length() || s.charAt(zeroIdx) != '\u1040') {
+            return false;
+        }
+        if (zeroIdx > 0) {
+            char before = s.charAt(zeroIdx - 1);
+            if (before >= '\u1040' && before <= '\u1049') {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean shouldTreatIncomingZeroAsWa(String cur) {
+        if (cur.isEmpty()) {
+            return false;
+        }
+        char prev = cur.charAt(cur.length() - 1);
+        if (prev >= '\u1040' && prev <= '\u1049') {
+            return false;
+        }
+        return (prev >= '\u1000' && prev <= '\u103F') || (prev >= '\u104C' && prev <= '\u1059');
+    }
+
+    private static void promoteStandaloneZeroBeforeMyanmar(StringBuilder sb, char incoming, boolean zawcode) {
+        int len = sb.length();
+        if (len == 0) {
+            return;
+        }
+        boolean incomingIsMyanmarLetterOrSign = isBaseConsonant(incoming) || isBurmeseSign(incoming);
+        if (!incomingIsMyanmarLetterOrSign) {
+            return;
+        }
+        if (sb.charAt(len - 1) == '\u1040' && convertStandaloneZeroToWa(sb.toString(), len - 1)) {
+            sb.setCharAt(len - 1, '\u101D');
+        } else if (zawcode && isBurmeseSign(incoming)) {
+            char prev = sb.charAt(len - 1);
+            char converted = convertZawcodeDigitLetter(prev);
+            if (converted != prev) {
+                sb.setCharAt(len - 1, converted);
+            }
+        }
+    }
+
+    private static boolean isClusterClosedForPrebaseRa(String s, int marksStart) {
+        for (int i = marksStart; i < s.length(); i++) {
+            char c = s.charAt(i);
+            // Allow attaching ြ onto consonant + optional medials + optional ေ/ာ/ါ
+            // (so ပ+ေ+ြ+ာ and ပ+ေ+ာ+ြ both compose ပြော). If finalized with း/်/့/ံ/ိ/ီ/ု/ူ/ဲ,
+            // treat ြ as pre-base UNBOUND_RA for the next consonant (e.g. စကား + ြ + ပ + ေ + ာ -> စကားပြော).
+            if (c != '\u1031' && c != '\u102C' && c != '\u102B' && !(c >= '\u103B' && c <= '\u103E')) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String appendConsonantBindingPrebase(StringBuilder sb, char cons, boolean zawcode) {
         String cur = sb.toString();
         if (cur.endsWith(UNBOUND_RA_E)) {
             sb.setLength(sb.length() - UNBOUND_RA_E.length());
@@ -173,7 +331,27 @@ final class BurmeseComposer {
             }
             return sb.toString();
         }
-        return appendScalar(sb, cons, true);
+        // Rescue bare orphan leading ြ or ေြ if present at very start of editable tail
+        if ("\u103C".equals(cur)) {
+            sb.setLength(0);
+            if (cons == '\u101E') {
+                sb.append('\u1029');
+            } else {
+                sb.append(mapUnboundU(cons)).append('\u103C');
+            }
+            return sb.toString();
+        }
+        if ("\u1031\u103C".equals(cur) || "\u103C\u1031".equals(cur)) {
+            sb.setLength(0);
+            char mapped = mapUnboundU(cons);
+            if (mapped == '\u101E') {
+                sb.append('\u1029').append('\u1031');
+            } else {
+                sb.append(mapped).append('\u103C').append('\u1031');
+            }
+            return sb.toString();
+        }
+        return appendScalar(sb, cons, zawcode);
     }
 
     private static char mapUnboundU(char cons) {
@@ -283,20 +461,46 @@ final class BurmeseComposer {
         }
 
         // Apply canonical Unicode ordering within the active Myanmar cluster.
-        int anchor = findClusterAnchor(cur);
-        if (anchor < 0) {
+        int marksStart = findClusterMarksStart(cur);
+        if (marksStart < 0) {
+            // Do not allow orphaned virama at empty/non-letter boundary.
+            if (ch == '\u1039') {
+                return cur;
+            }
             sb.append(ch);
             return sb.toString();
         }
+        if (ch == '\u1039') {
+            // Virama (္) stacks directly after a bare consonant (or C+ေ handled above).
+            if (marksStart == sb.length()) {
+                sb.append(ch);
+            }
+            return sb.toString();
+        }
 
-        // ော/ါ + ် -> sealed word end or asat; allow medials to move before existing marks.
+        // Prevent duplicate medials anywhere in the active syllable (even after ာ / ါ / း).
         boolean isMedial = ch >= '\u103B' && ch <= '\u103E';
-        String cluster = cur.substring(anchor);
-        boolean closed = cluster.contains("\u102B") || cluster.contains("\u102C")
-            || cluster.contains("\u103A\u1037") || cluster.contains("\u1037\u103A");
+        if (isMedial) {
+            for (int k = sb.length() - 1; k >= marksStart; k--) {
+                if (sb.charAt(k) == ch) {
+                    sb.deleteCharAt(k);
+                }
+            }
+        }
+
+        String marks = sb.substring(marksStart);
+        boolean closed = marks.contains("\u102B") || marks.contains("\u102C")
+            || marks.contains("\u103A\u1037") || marks.contains("\u1037\u103A");
         if (closed && !isMedial) {
-            // Keep canonical ် + ့ -> ့ + ် ordering at closed syllable end.
+            if (!zawcode && marks.indexOf(ch) >= 0
+                    && (ch == '\u102B' || ch == '\u102C' || ch == '\u1038'
+                        || ch == '\u103A' || ch == '\u1037' || ch == '\u1036')) {
+                return sb.toString();
+            }
+            // Keep canonical ် + ့ -> ့ + ် ordering at closed syllable end, and း always last.
             if (ch == '\u1037' && sb.charAt(sb.length() - 1) == '\u103A') {
+                sb.insert(sb.length() - 1, ch);
+            } else if (ch != '\u1038' && sb.charAt(sb.length() - 1) == '\u1038') {
                 sb.insert(sb.length() - 1, ch);
             } else {
                 sb.append(ch);
@@ -304,26 +508,21 @@ final class BurmeseComposer {
             return normalizeEndingCombinations(sb);
         }
 
-        // In UNICODE (mboard) mode, replace mutually exclusive active marks in the current run.
+        // In UNICODE mode, replace mutually exclusive or duplicate marks across the whole active syllable.
         if (!zawcode) {
             String conflicts = replacedMarksForUnicode(ch);
             if (conflicts != null) {
-                int i = sb.length();
-                while (i > anchor) {
+                for (int i = sb.length(); i > marksStart; i--) {
                     char prev = sb.charAt(i - 1);
-                    if (!isEditableMark(prev)) {
-                        break;
-                    }
                     if (conflicts.indexOf(prev) >= 0) {
                         sb.deleteCharAt(i - 1);
                     }
-                    i--;
                 }
             }
         }
 
         int insertAt = sb.length();
-        while (insertAt > anchor) {
+        while (insertAt > marksStart) {
             char prev = sb.charAt(insertAt - 1);
             if (!movesBefore(ch, prev)) {
                 break;
@@ -353,14 +552,11 @@ final class BurmeseComposer {
 
     private static String applyKinzi(StringBuilder sb) {
         String cur = sb.toString();
-        // If trailing င + ် already exists right before kinzi tap, replace it? Wait: if preceded by syllable C + ...,
-        // hop KINZI (င်္) before the current base consonant (+ stacked consonants).
         int len = cur.length();
         int idx = len;
-        // Walk backwards across trailing tone/vowel/medial marks to locate the consonant carrying this kinzi.
         while (idx > 0) {
             char c = cur.charAt(idx - 1);
-            if (isEditableMark(c) || c == '\u102B' || c == '\u102C' || c == '\u1038') {
+            if (isClusterMark(c)) {
                 idx--;
             } else {
                 break;
@@ -368,7 +564,6 @@ final class BurmeseComposer {
         }
         if (idx > 0 && isBaseConsonant(cur.charAt(idx - 1))) {
             int consPos = idx - 1;
-            // Include stacked consonant chain (C1 + ္ + C2) if present.
             while (consPos >= 2 && cur.charAt(consPos - 1) == '\u1039'
                     && isBaseConsonant(cur.charAt(consPos - 2))) {
                 consPos -= 2;
@@ -380,19 +575,18 @@ final class BurmeseComposer {
         return sb.toString();
     }
 
-    private static int findClusterAnchor(String s) {
-        for (int i = s.length() - 1; i >= 0; i--) {
-            char c = s.charAt(i);
-            if (isBaseConsonant(c)) {
-                // Step back over stacked virama chain C1 + ္ + C2.
-                if (i >= 2 && s.charAt(i - 1) == '\u1039' && isBaseConsonant(s.charAt(i - 2))) {
-                    continue;
-                }
-                return i;
-            }
-            if (!isEditableMark(c) && c != '\u102B' && c != '\u102C' && c != '\u1038') {
-                return -1;
-            }
+    /**
+     * Returns the index right after the active syllable's base/stacked consonant head
+     * (so all medials, vowels, asat, and tones of the active syllable lie in s[marksStart..s.length())),
+     * or -1 if no active Myanmar consonant cluster precedes the cursor.
+     */
+    private static int findClusterMarksStart(String s) {
+        int i = s.length();
+        while (i > 0 && isClusterMark(s.charAt(i - 1))) {
+            i--;
+        }
+        if (i > 0 && isBaseConsonant(s.charAt(i - 1))) {
+            return i;
         }
         return -1;
     }
@@ -418,6 +612,10 @@ final class BurmeseComposer {
         return (c >= '\u102B' && c <= '\u103E') || c == '\u103A';
     }
 
+    private static boolean isClusterMark(char c) {
+        return isEditableMark(c) || c == '\u102B' || c == '\u102C' || c == '\u1038';
+    }
+
     private static char convertZawcodeDigitLetter(char prev) {
         switch (prev) {
             case '\u1040': return '\u101D'; // ၀ -> ဝ
@@ -438,7 +636,12 @@ final class BurmeseComposer {
             case '\u103C':
             case '\u103D':
             case '\u103E':
+            case '\u1037':
+            case '\u1038':
                 return String.valueOf(incoming);
+            case '\u102B':
+            case '\u102C':
+                return "\u102B\u102C";
             case '\u102D':
             case '\u102E':
                 return "\u102D\u102E\u1032\u103A";
@@ -457,18 +660,18 @@ final class BurmeseComposer {
 
     private static boolean movesBefore(char incoming, char previous) {
         switch (incoming) {
-            case '\u103B': return "\u103C\u103D\u103E\u1031\u102D\u102E\u102F\u1030\u1032\u1036\u1037\u102B\u102C".indexOf(previous) >= 0;
-            case '\u103C': return "\u103D\u103E\u1031\u102D\u102E\u102F\u1030\u1032\u1036\u1037\u102B\u102C".indexOf(previous) >= 0;
-            case '\u103D': return "\u103E\u1031\u102D\u102E\u102F\u1030\u1032\u1036\u1037\u102B\u102C".indexOf(previous) >= 0;
-            case '\u103E': return "\u1031\u102D\u102E\u102F\u1030\u1032\u1036\u1037\u102B\u102C\u103A".indexOf(previous) >= 0;
+            case '\u103B': return "\u103C\u103D\u103E\u1031\u102D\u102E\u102F\u1030\u1032\u1036\u1037\u102B\u102C\u103A\u1038".indexOf(previous) >= 0;
+            case '\u103C': return "\u103D\u103E\u1031\u102D\u102E\u102F\u1030\u1032\u1036\u1037\u102B\u102C\u103A\u1038".indexOf(previous) >= 0;
+            case '\u103D': return "\u103E\u1031\u102D\u102E\u102F\u1030\u1032\u1036\u1037\u102B\u102C\u103A\u1038".indexOf(previous) >= 0;
+            case '\u103E': return "\u1031\u102D\u102E\u102F\u1030\u1032\u1036\u1037\u102B\u102C\u103A\u1038".indexOf(previous) >= 0;
             case '\u102D':
-            case '\u102E': return "\u102F\u1030\u1036\u1037".indexOf(previous) >= 0;
+            case '\u102E': return "\u102F\u1030\u1036\u1037\u1038".indexOf(previous) >= 0;
             case '\u102F':
-            case '\u1030': return "\u1032\u1036\u1037".indexOf(previous) >= 0;
+            case '\u1030': return "\u1032\u1036\u1037\u1038".indexOf(previous) >= 0;
             case '\u1032':
-            case '\u1036': return previous == '\u1037';
-            case '\u1037': return previous == '\u103A';
-            case '\u103A': return "\u1031\u102F\u1030".indexOf(previous) >= 0;
+            case '\u1036': return previous == '\u1037' || previous == '\u1038';
+            case '\u1037': return previous == '\u103A' || previous == '\u1038';
+            case '\u103A': return "\u1031\u102F\u1030\u1038".indexOf(previous) >= 0;
             default: return false;
         }
     }

@@ -34,10 +34,18 @@ version="${BASH_REMATCH[2]}"
 tag="v$version"
 "$tools/apksigner" verify "$apk"
 
+gradle_cfg=$(gh api -H 'Accept: application/vnd.github.raw+json' \
+  "repos/$repository/contents/app/build.gradle?ref=$tag" 2>/dev/null || true)
 manifest=$(gh api -H 'Accept: application/vnd.github.raw+json' \
   "repos/$repository/contents/app/src/main/AndroidManifest.xml?ref=$tag")
-if [[ "$manifest" != *"android:versionName=\"$version\""* ||
-      "$manifest" != *"android:versionCode=\"$version_code\""* ]]; then
+if [[ -n "$gradle_cfg" ]]; then
+  if [[ ! "$gradle_cfg" =~ versionCode[[:space:]]+$version_code\b ||
+        ! "$gradle_cfg" =~ versionName[[:space:]]+[\'\"]$version[\'\"] ]]; then
+    echo "APK version does not match app/build.gradle at $tag." >&2
+    exit 1
+  fi
+elif [[ "$manifest" != *"android:versionName=\"$version\""* ||
+        "$manifest" != *"android:versionCode=\"$version_code\""* ]]; then
   echo "APK version does not match the Android manifest at $tag." >&2
   exit 1
 fi

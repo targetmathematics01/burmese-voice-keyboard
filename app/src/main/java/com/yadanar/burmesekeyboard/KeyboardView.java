@@ -6,6 +6,7 @@ import android.content.res.Configuration;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.RectF;
+import android.graphics.Typeface;
 import android.graphics.drawable.RippleDrawable;
 import android.media.AudioManager;
 import android.os.Build;
@@ -14,6 +15,7 @@ import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.os.VibratorManager;
 import android.text.TextUtils;
+import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
@@ -23,6 +25,7 @@ import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
+import android.widget.PopupWindow;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
@@ -65,32 +68,6 @@ final class KeyboardView extends LinearLayout {
         void cancelVoice();
     }
 
-    // Gboard / mboard 4-row Myanmar Unicode layout (all consonants + vowels including ီ).
-    private static final String[] BURMESE_UNICODE = {
-        "ဈ ဝ ဋ ုံ ော ဪ ရ ဂ ဟ ၏",
-        "ဆ တ န မ အ ပ က င သ စ",
-        "ေ ျ ိ ် ါ ့ ြ ု ူ း",
-        "ဖ ထ ခ လ ဘ ည ာ ယ"
-    };
-    private static final String[] BURMESE_UNICODE_SHIFT = {
-        "၁ ၂ ၃ ၄ ၅ ၆ ၇ ၈ ၉ ၀",
-        "ဍ ဏ္ဍ ဣ ၎င်း ဤ ၌ ဥ ၍ ဿ ဏ",
-        "ဗ ှ ီ ္ ွ ံ ဲ ဒ ဓ င်္",
-        "ဇ ဌ ဃ ဠ ဎ ဉ ဦ ဧ"
-    };
-    // KeyMagic ZawCode 4-row layout (visual Zawgyi key positions producing canonical Unicode).
-    private static final String[] BURMESE_ZAWCODE = {
-        "၁ ၂ ၃ ၄ ၅ ၆ ၇ ၈ ၉ ၀",
-        "ဆ တ န မ အ ပ က င သ စ",
-        "ေ ျ ိ ် ါ ့ ြ ု ူ း",
-        "ဖ ထ ခ လ ဘ ည ာ ယ"
-    };
-    private static final String[] BURMESE_ZAWCODE_SHIFT = {
-        "ဍ ဏ္ဍ ဋ ၌ ဩ ဪ ရ ဂ ဝ ဟ",
-        "ဣ ဤ ဥ ဦ ဧ ဿ ၍ ၎င်း ဏ ၏",
-        "ဗ ှ ီ င်္ ွ ံ ဲ ဒ ဓ ါ်",
-        "ဇ ဌ ဃ ဠ ဎ ဉ ဈ ္"
-    };
     private static final String[] ENGLISH = {
         "1 2 3 4 5 6 7 8 9 0",
         "q w e r t y u i o p",
@@ -103,7 +80,9 @@ final class KeyboardView extends LinearLayout {
         "@ # % & - + ( ) / :",
         "! ? ; ' \" , . ။"
     };
+    private static final String[] ENGLISH_DOT_ALTS = {"?", "!", ",", "'", "\"", ":"};
 
+    private static final long LONG_PRESS_DELAY_MS = 240L;
     private static final long BACKSPACE_INITIAL_DELAY_MS = 350L;
     private static final long BACKSPACE_REPEAT_MS = 55L;
     private static final long BACKSPACE_FAST_REPEAT_MS = 32L;
@@ -113,6 +92,7 @@ final class KeyboardView extends LinearLayout {
     private final Vibrator vibrator;
     private final LinearLayout keyRows;
     private final TextView emojiToggle;
+    private final TextView modeToggle;
     private final TextView status;
     private final HorizontalScrollView suggestionScroll;
     private final LinearLayout suggestionRow;
@@ -127,6 +107,9 @@ final class KeyboardView extends LinearLayout {
     private Voice currentVoice = Voice.IDLE;
     private List<Suggestion> currentSuggestions = Collections.emptyList();
     private boolean emojiSearchActive;
+    private View activeTouchKey;
+    private PopupWindow altPopup;
+    private LinearLayout altPopupStrip;
 
     KeyboardView(Context context, Actions actions) {
         super(context);
@@ -141,13 +124,15 @@ final class KeyboardView extends LinearLayout {
 
         boolean landscape = getResources().getConfiguration().orientation
             == Configuration.ORIENTATION_LANDSCAPE;
-        rowHeight = landscape ? 36 : 50;
-        bottomRowHeight = landscape ? 34 : 45;
+        rowHeight = landscape ? 37 : 52;
+        bottomRowHeight = landscape ? 35 : 47;
         setOrientation(VERTICAL);
-        setPadding(dp(2), dp(3), dp(2), dp(3));
+        setMotionEventSplittingEnabled(false);
+        setPadding(dp(3), dp(3), dp(3), dp(3));
         setBackgroundColor(Ui.PAPER);
 
         LinearLayout toolbar = new LinearLayout(context);
+        toolbar.setMotionEventSplittingEnabled(false);
         toolbar.setGravity(Gravity.CENTER_VERTICAL);
         addView(toolbar, new LayoutParams(LayoutParams.MATCH_PARENT, dp(landscape ? 30 : 38)));
 
@@ -164,8 +149,16 @@ final class KeyboardView extends LinearLayout {
         Ui.action(emojiToggle, Ui.CONTROL, 7, 0, actions::toggleEmoji);
         attachTouchFeedback(emojiToggle, AudioManager.FX_KEYPRESS_STANDARD);
         LinearLayout.LayoutParams emojiParams = new LayoutParams(dp(30), dp(26));
-        emojiParams.setMargins(0, 0, dp(5), 0);
+        emojiParams.setMargins(0, 0, dp(4), 0);
         toolbar.addView(emojiToggle, emojiParams);
+
+        modeToggle = Ui.label(context, "UNI", 10, Ui.INK, true);
+        modeToggle.setContentDescription(context.getString(R.string.burmese_mode_switch));
+        Ui.action(modeToggle, Ui.CONTROL, 7, 0, actions::toggleBurmeseMode);
+        attachTouchFeedback(modeToggle, AudioManager.FX_KEYPRESS_STANDARD);
+        LinearLayout.LayoutParams modeParams = new LayoutParams(dp(36), dp(26));
+        modeParams.setMargins(0, 0, dp(5), 0);
+        toolbar.addView(modeToggle, modeParams);
 
         FrameLayout centerHost = new FrameLayout(context);
         toolbar.addView(centerHost, new LayoutParams(0, LayoutParams.MATCH_PARENT, 1));
@@ -230,8 +223,16 @@ final class KeyboardView extends LinearLayout {
 
         keyRows = new LinearLayout(context);
         keyRows.setOrientation(VERTICAL);
+        keyRows.setMotionEventSplittingEnabled(false);
         addView(keyRows, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
         refreshCenterToolbar();
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        dismissAltPopup();
+        activeTouchKey = null;
+        super.onDetachedFromWindow();
     }
 
     @Override
@@ -248,77 +249,105 @@ final class KeyboardView extends LinearLayout {
 
     void renderKeys(Layout layout, Layout language, BurmeseComposer.Mode burmeseMode,
                     boolean shift, String enterLabel) {
+        dismissAltPopup();
+        activeTouchKey = null;
         emojiToggle.setBackground(Ui.shape(getContext(), Ui.CONTROL, 7, 0));
         emojiToggle.setTextColor(Ui.INK);
-        keyRows.removeAllViews();
         boolean isZawcode = burmeseMode == BurmeseComposer.Mode.ZAWCODE;
-        String[] rows;
-        switch (layout) {
-            case ENGLISH: rows = ENGLISH; break;
-            case SYMBOLS: rows = SYMBOLS; break;
-            default:
-                rows = isZawcode
-                    ? (shift ? BURMESE_ZAWCODE_SHIFT : BURMESE_ZAWCODE)
-                    : (shift ? BURMESE_UNICODE_SHIFT : BURMESE_UNICODE);
-        }
+        modeToggle.setVisibility(language == Layout.BURMESE ? VISIBLE : GONE);
+        modeToggle.setText(isZawcode ? "ZAW" : "UNI");
+        modeToggle.setTextColor(isZawcode ? Ui.DARK : Ui.INK);
+        modeToggle.setBackground(new RippleDrawable(
+            ColorStateList.valueOf(isZawcode ? 0x22000000 : 0x2AFFFFFF),
+            Ui.shape(getContext(), isZawcode ? Ui.ACTIVE : Ui.CONTROL, 7, 0), null));
 
-        for (int i = 0; i < rows.length; i++) {
-            LinearLayout row = row(rowHeight);
-            boolean last = i == rows.length - 1;
-            if (last && layout != Layout.SYMBOLS) {
-                key(row, "⇧", getContext().getString(R.string.shift), shift ? Ui.ACTIVE : Ui.CONTROL,
-                    shift ? Ui.DARK : Ui.INK, 1.15f, AudioManager.FX_KEYPRESS_STANDARD,
-                    actions::toggleShift);
-            }
-            for (String value : rows[i].split(" ")) {
-                String text = layout == Layout.ENGLISH && shift ? value.toUpperCase(Locale.ROOT) : value;
-                String cap = isMyanmarMark(text) ? "◌" + text : text;
-                key(row, cap, text, Ui.SURFACE, Ui.INK, 1f, AudioManager.FX_KEYPRESS_STANDARD,
-                    () -> actions.type(text));
-            }
-            if (last) {
-                backspaceKey(row, 1.15f);
-            }
-        }
+        keyRows.removeAllViews();
 
-        LinearLayout bottom = row(bottomRowHeight);
-        String symbols = layout == Layout.SYMBOLS ? (language == Layout.BURMESE ? "မြန်" : "ABC") : "123";
-        if (language == Layout.BURMESE) {
-            key(bottom, symbols, null, Ui.CONTROL, Ui.INK, 1.0f, AudioManager.FX_KEYPRESS_STANDARD,
-                actions::toggleSymbols);
-            key(bottom, "EN", getContext().getString(R.string.language_switch),
-                Ui.CONTROL, Ui.INK, 0.9f, AudioManager.FX_KEYPRESS_STANDARD, actions::toggleLanguage);
-            key(bottom, isZawcode ? "ZAW" : "UNI", getContext().getString(R.string.burmese_mode_switch),
-                isZawcode ? Ui.ACTIVE : Ui.CONTROL, isZawcode ? Ui.DARK : Ui.INK,
-                1.05f, AudioManager.FX_KEYPRESS_STANDARD, actions::toggleBurmeseMode);
-            key(bottom, "၊", null, Ui.SURFACE, Ui.INK, 0.75f, AudioManager.FX_KEYPRESS_STANDARD,
-                () -> actions.type("၊"));
-            key(bottom, isZawcode ? "ZawCode" : "Unicode", getContext().getString(R.string.space),
-                Ui.SURFACE, Ui.MUTED, 3.15f, AudioManager.FX_KEYPRESS_SPACEBAR,
-                () -> actions.type(" "));
-            key(bottom, "။", null, Ui.SURFACE, Ui.INK, 0.75f, AudioManager.FX_KEYPRESS_STANDARD,
-                () -> actions.type("။"));
-            key(bottom, "↵", enterLabel, Ui.ACTIVE, Ui.DARK, 1.2f, AudioManager.FX_KEYPRESS_RETURN,
-                actions::enter);
+        if (layout == Layout.BURMESE) {
+            FrozenKeymap.KeySpec[][] bRows = FrozenKeymap.burmeseRows(shift);
+            for (int i = 0; i < bRows.length; i++) {
+                LinearLayout row = row(rowHeight);
+                boolean last = i == bRows.length - 1;
+                if (last) {
+                    controlKey(row, "⇧", getContext().getString(R.string.shift),
+                        shift ? Ui.ACTIVE : Ui.CONTROL, shift ? Ui.DARK : Ui.INK,
+                        1.5f, AudioManager.FX_KEYPRESS_STANDARD, actions::toggleShift);
+                }
+                for (FrozenKeymap.KeySpec spec : bRows[i]) {
+                    charKey(row, spec, 1f);
+                }
+                if (last) {
+                    backspaceKey(row, 1.5f);
+                }
+            }
         } else {
-            key(bottom, symbols, null, Ui.CONTROL, Ui.INK, 1.1f, AudioManager.FX_KEYPRESS_STANDARD,
-                actions::toggleSymbols);
-            key(bottom, "မြန်", getContext().getString(R.string.language_switch),
+            String[] rows = layout == Layout.ENGLISH ? ENGLISH : SYMBOLS;
+            for (int i = 0; i < rows.length; i++) {
+                LinearLayout row = row(rowHeight);
+                boolean last = i == rows.length - 1;
+                if (last && layout != Layout.SYMBOLS) {
+                    controlKey(row, "⇧", getContext().getString(R.string.shift),
+                        shift ? Ui.ACTIVE : Ui.CONTROL, shift ? Ui.DARK : Ui.INK,
+                        1.5f, AudioManager.FX_KEYPRESS_STANDARD, actions::toggleShift);
+                }
+                for (String value : rows[i].split(" ")) {
+                    String text = layout == Layout.ENGLISH && shift ? value.toUpperCase(Locale.ROOT) : value;
+                    FrozenKeymap.KeySpec spec = new FrozenKeymap.KeySpec(text, text, null);
+                    charKey(row, spec, 1f);
+                }
+                if (last) {
+                    backspaceKey(row, layout == Layout.SYMBOLS ? 1.25f : 1.5f);
+                }
+            }
+        }
+
+        // Row 5 (Bottom Row): Exact Frozen Keyboard layout
+        LinearLayout bottom = row(bottomRowHeight);
+        if (layout == Layout.BURMESE) {
+            // 123 | ABC | ရ (shift: ဂ) | Space | ဟ (shift: ၊) | ယ (shift: ။) | ↵
+            controlKey(bottom, "123", null, Ui.CONTROL, Ui.INK, 1.1f,
+                AudioManager.FX_KEYPRESS_STANDARD, actions::toggleSymbols);
+            controlKey(bottom, "ABC", getContext().getString(R.string.language_switch),
                 Ui.CONTROL, Ui.INK, 1.1f, AudioManager.FX_KEYPRESS_STANDARD, actions::toggleLanguage);
-            key(bottom, ",", null, Ui.SURFACE, Ui.INK, 0.85f, AudioManager.FX_KEYPRESS_STANDARD,
-                () -> actions.type(","));
-            key(bottom, "English", getContext().getString(R.string.space), Ui.SURFACE, Ui.MUTED, 3.7f,
-                AudioManager.FX_KEYPRESS_SPACEBAR, () -> actions.type(" "));
-            key(bottom, ".", null, Ui.SURFACE, Ui.INK, 0.85f, AudioManager.FX_KEYPRESS_STANDARD,
-                () -> actions.type("."));
-            key(bottom, "↵", enterLabel, Ui.ACTIVE, Ui.DARK, 1.2f, AudioManager.FX_KEYPRESS_RETURN,
-                actions::enter);
+            charKey(bottom, FrozenKeymap.bottomLeftConsonant(shift), 1.0f);
+            spaceKey(bottom, isZawcode ? "မြန်မာ · Zaw" : "မြန်မာ", 3.5f);
+            charKey(bottom, FrozenKeymap.bottomRightConsonant1(shift), 1.0f);
+            charKey(bottom, FrozenKeymap.bottomRightConsonant2(shift), 1.0f);
+            controlKey(bottom, "↵", enterLabel, Ui.ACTIVE, Ui.DARK, 1.3f,
+                AudioManager.FX_KEYPRESS_RETURN, actions::enter);
+        } else if (layout == Layout.ENGLISH) {
+            // ကခ | 123 | , | English | . (long-press ? ! , ' " :) | ↵
+            controlKey(bottom, "ကခ", getContext().getString(R.string.language_switch),
+                Ui.CONTROL, Ui.INK, 1.15f, AudioManager.FX_KEYPRESS_STANDARD, actions::toggleLanguage);
+            controlKey(bottom, "123", null, Ui.CONTROL, Ui.INK, 1.1f,
+                AudioManager.FX_KEYPRESS_STANDARD, actions::toggleSymbols);
+            charKey(bottom, new FrozenKeymap.KeySpec(",", ",", null), 0.9f);
+            spaceKey(bottom, "English", 4.65f);
+            charKey(bottom, new FrozenKeymap.KeySpec(".", ".", "?", ENGLISH_DOT_ALTS), 0.9f);
+            controlKey(bottom, "↵", enterLabel, Ui.ACTIVE, Ui.DARK, 1.3f,
+                AudioManager.FX_KEYPRESS_RETURN, actions::enter);
+        } else {
+            // SYMBOLS bottom row
+            String backLabel = language == Layout.BURMESE ? "ကခ" : "ABC";
+            String switchLang = language == Layout.BURMESE ? "ABC" : "ကခ";
+            controlKey(bottom, backLabel, null, Ui.CONTROL, Ui.INK, 1.15f,
+                AudioManager.FX_KEYPRESS_STANDARD, actions::toggleSymbols);
+            controlKey(bottom, switchLang, getContext().getString(R.string.language_switch),
+                Ui.CONTROL, Ui.INK, 1.1f, AudioManager.FX_KEYPRESS_STANDARD, actions::toggleLanguage);
+            charKey(bottom, new FrozenKeymap.KeySpec("၊", "၊", null), 0.9f);
+            spaceKey(bottom, language == Layout.BURMESE ? "မြန်မာ" : "English", 4.65f);
+            charKey(bottom, new FrozenKeymap.KeySpec("။", "။", null), 0.9f);
+            controlKey(bottom, "↵", enterLabel, Ui.ACTIVE, Ui.DARK, 1.3f,
+                AudioManager.FX_KEYPRESS_RETURN, actions::enter);
         }
     }
 
     void renderEmoji(EmojiCatalog catalog, int selectedCat, Layout language) {
+        dismissAltPopup();
+        activeTouchKey = null;
         emojiToggle.setBackground(Ui.shape(getContext(), Ui.ACTIVE, 7, 0));
         emojiToggle.setTextColor(Ui.DARK);
+        modeToggle.setVisibility(GONE);
         keyRows.removeAllViews();
 
         int totalHeightPx = dp(rowHeight * 4 + bottomRowHeight);
@@ -401,8 +430,8 @@ final class KeyboardView extends LinearLayout {
         }
 
         LinearLayout bottom = row(bottomRowHeight);
-        String backLabel = language == Layout.BURMESE ? "မြန်" : "ABC";
-        key(bottom, backLabel, null, Ui.CONTROL, Ui.INK, 1.3f, AudioManager.FX_KEYPRESS_STANDARD,
+        String backLabel = language == Layout.BURMESE ? "ကခ" : "ABC";
+        controlKey(bottom, backLabel, null, Ui.CONTROL, Ui.INK, 1.3f, AudioManager.FX_KEYPRESS_STANDARD,
             actions::toggleEmoji);
         TextView titleView = Ui.label(getContext(), catTitle, 11, Ui.MUTED, false);
         titleView.setGravity(Gravity.CENTER);
@@ -492,21 +521,28 @@ final class KeyboardView extends LinearLayout {
 
     private LinearLayout row(int heightDp) {
         LinearLayout row = new LinearLayout(getContext());
+        row.setMotionEventSplittingEnabled(false);
         row.setGravity(Gravity.CENTER);
         keyRows.addView(row, new LayoutParams(LayoutParams.MATCH_PARENT, dp(heightDp)));
         return row;
     }
 
-    private TextView createKeyView(LinearLayout row, String text, String description,
-                                   int fill, int foreground, float weight) {
+    private LayoutParams keyLayoutParams(float weight) {
+        LayoutParams params = new LayoutParams(0, LayoutParams.MATCH_PARENT, weight);
+        float density = getResources().getDisplayMetrics().density;
+        int hMargin = Math.max(2, Math.round(2.2f * density));
+        int vMargin = Math.max(2, Math.round(2.5f * density));
+        params.setMargins(hMargin, vMargin, hMargin, vMargin);
+        return params;
+    }
+
+    private TextView createControlKeyView(LinearLayout row, String text, String description,
+                                          int fill, int foreground, float weight) {
         boolean asciiWord = text.length() > 1 && text.codePointAt(0) < 128;
-        float size = (asciiWord || text.length() > 2) ? 13.5f : 19f;
-        if (isMyanmarMark(text.substring(text.startsWith("◌") ? 1 : 0))) {
-            size = 17f;
-        }
+        float size = (asciiWord || text.length() > 2) ? 13f : 17.5f;
         TextView key = Ui.label(getContext(), text, Math.round(size), foreground, false);
         key.setTextSize(size);
-        if (description != null && !description.equals(text) && !text.startsWith("◌")) {
+        if (description != null && !description.equals(text)) {
             key.setContentDescription(description);
         }
         key.setSingleLine(true);
@@ -523,23 +559,272 @@ final class KeyboardView extends LinearLayout {
                 info.setClassName(android.widget.Button.class.getName());
             }
         });
-        LayoutParams params = new LayoutParams(0, LayoutParams.MATCH_PARENT, weight);
-        int hMargin = Math.max(1, Math.round(1.5f * getResources().getDisplayMetrics().density));
-        int vMargin = Math.max(2, Math.round(2.0f * getResources().getDisplayMetrics().density));
-        params.setMargins(hMargin, vMargin, hMargin, vMargin);
-        row.addView(key, params);
+        row.addView(key, keyLayoutParams(weight));
         return key;
     }
 
-    private void key(LinearLayout row, String text, String description,
-                     int fill, int foreground, float weight, int soundEffect, Runnable press) {
-        TextView key = createKeyView(row, text, description, fill, foreground, weight);
-        key.setOnClickListener(view -> press.run());
-        attachTouchFeedback(key, soundEffect);
+    private void controlKey(LinearLayout row, String text, String description,
+                            int fill, int foreground, float weight, int soundEffect, Runnable press) {
+        TextView key = createControlKeyView(row, text, description, fill, foreground, weight);
+        bindAntiSnagTap(key, soundEffect, press);
+    }
+
+    private void spaceKey(LinearLayout row, String labelText, float weight) {
+        TextView key = createControlKeyView(row, labelText,
+            getContext().getString(R.string.space), Ui.SURFACE, Ui.MUTED, weight);
+        key.setTextSize(12.5f);
+        bindAntiSnagTap(key, AudioManager.FX_KEYPRESS_SPACEBAR, () -> actions.type(" "));
+    }
+
+    private void bindAntiSnagTap(View key, int soundEffect, Runnable press) {
+        key.setOnClickListener(v -> press.run());
+        final int slopX = dp(8);
+        final int slopY = dp(10);
+        final boolean[] cancelled = {false};
+        key.setOnTouchListener((view, event) -> {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    if (activeTouchKey != null && activeTouchKey != view) {
+                        return true;
+                    }
+                    activeTouchKey = view;
+                    cancelled[0] = false;
+                    view.setPressed(true);
+                    if (view.getBackground() != null) {
+                        view.getBackground().setHotspot(event.getX(), event.getY());
+                    }
+                    playKeyFeedback(view, soundEffect, false);
+                    return true;
+                case MotionEvent.ACTION_MOVE:
+                    if (activeTouchKey != view || cancelled[0]) {
+                        return true;
+                    }
+                    float x = event.getX();
+                    float y = event.getY();
+                    if (x < -slopX || x > view.getWidth() + slopX
+                            || y < -slopY || y > view.getHeight() + slopY) {
+                        cancelled[0] = true;
+                        view.setPressed(false);
+                    }
+                    return true;
+                case MotionEvent.ACTION_UP:
+                    if (activeTouchKey == view) {
+                        activeTouchKey = null;
+                    }
+                    boolean fire = view.isPressed() && !cancelled[0];
+                    view.setPressed(false);
+                    if (fire) {
+                        press.run();
+                    }
+                    return true;
+                case MotionEvent.ACTION_CANCEL:
+                    if (activeTouchKey == view) {
+                        activeTouchKey = null;
+                    }
+                    cancelled[0] = true;
+                    view.setPressed(false);
+                    return true;
+                default:
+                    return false;
+            }
+        });
+    }
+
+    private void charKey(LinearLayout row, FrozenKeymap.KeySpec spec, float weight) {
+        KeyCapView key = new KeyCapView(getContext(), spec.label, spec.hint);
+        key.setContentDescription(spec.commit);
+        key.setBackground(new RippleDrawable(
+            ColorStateList.valueOf(0x2AFFFFFF),
+            Ui.shape(getContext(), Ui.SURFACE, 7, Ui.EDGE), null));
+        row.addView(key, keyLayoutParams(weight));
+
+        // Accessibility click fallback (TalkBack / Switch Access)
+        key.setOnClickListener(v -> actions.type(spec.commit));
+
+        final int slopX = dp(8);
+        final int slopY = dp(10);
+        final boolean[] cancelled = {false};
+        final boolean[] longPressed = {false};
+        final int[] selectedAlt = {0};
+        final float[] popupAnchorRawX = {0f};
+
+        final Runnable triggerLongPress = () -> {
+            if (activeTouchKey != key || cancelled[0] || !key.isAttachedToWindow() || !key.isPressed()) {
+                return;
+            }
+            if (spec.alternates.length == 0) {
+                return;
+            }
+            longPressed[0] = true;
+            selectedAlt[0] = 0;
+            playKeyFeedback(key, AudioManager.FX_KEYPRESS_STANDARD, true);
+            showAltPopup(key, spec.alternates, 0);
+        };
+
+        key.setOnTouchListener((view, event) -> {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    if (activeTouchKey != null && activeTouchKey != view) {
+                        return true;
+                    }
+                    activeTouchKey = view;
+                    cancelled[0] = false;
+                    longPressed[0] = false;
+                    selectedAlt[0] = 0;
+                    popupAnchorRawX[0] = event.getRawX();
+                    view.setPressed(true);
+                    if (view.getBackground() != null) {
+                        view.getBackground().setHotspot(event.getX(), event.getY());
+                    }
+                    playKeyFeedback(view, AudioManager.FX_KEYPRESS_STANDARD, false);
+                    view.removeCallbacks(triggerLongPress);
+                    if (spec.alternates.length > 0) {
+                        view.postDelayed(triggerLongPress, LONG_PRESS_DELAY_MS);
+                    }
+                    return true;
+                case MotionEvent.ACTION_MOVE:
+                    if (activeTouchKey != view || cancelled[0]) {
+                        return true;
+                    }
+                    float x = event.getX();
+                    float y = event.getY();
+                    if (!longPressed[0]) {
+                        if (x < -slopX || x > view.getWidth() + slopX
+                                || y < -slopY || y > view.getHeight() + slopY) {
+                            cancelled[0] = true;
+                            view.removeCallbacks(triggerLongPress);
+                            view.setPressed(false);
+                        }
+                    } else {
+                        if (y < -dp(72) || y > view.getHeight() + dp(48)) {
+                            cancelled[0] = true;
+                            dismissAltPopup();
+                            view.setPressed(false);
+                        } else if (spec.alternates.length > 1) {
+                            int stepPx = Math.max(dp(28), dp(38));
+                            int deltaIdx = Math.round((event.getRawX() - popupAnchorRawX[0]) / stepPx);
+                            int nextIdx = Math.max(0, Math.min(spec.alternates.length - 1, deltaIdx));
+                            if (nextIdx != selectedAlt[0]) {
+                                selectedAlt[0] = nextIdx;
+                                updateAltPopupSelection(nextIdx);
+                                playKeyFeedback(view, AudioManager.FX_KEYPRESS_STANDARD, true);
+                            }
+                        }
+                    }
+                    return true;
+                case MotionEvent.ACTION_UP:
+                    view.removeCallbacks(triggerLongPress);
+                    if (activeTouchKey == view) {
+                        activeTouchKey = null;
+                    }
+                    boolean shouldCommit = !cancelled[0] && view.isPressed();
+                    boolean wasLong = longPressed[0];
+                    int chosen = selectedAlt[0];
+                    dismissAltPopup();
+                    view.setPressed(false);
+                    if (shouldCommit) {
+                        String commit = (wasLong && spec.alternates.length > 0)
+                            ? spec.alternates[Math.max(0, Math.min(spec.alternates.length - 1, chosen))]
+                            : spec.commit;
+                        actions.type(commit);
+                    }
+                    return true;
+                case MotionEvent.ACTION_CANCEL:
+                    view.removeCallbacks(triggerLongPress);
+                    if (activeTouchKey == view) {
+                        activeTouchKey = null;
+                    }
+                    cancelled[0] = true;
+                    dismissAltPopup();
+                    view.setPressed(false);
+                    return true;
+                default:
+                    return false;
+            }
+        });
+    }
+
+    private void showAltPopup(View anchorKey, String[] alternates, int selectedIdx) {
+        dismissAltPopup();
+        if (alternates == null || alternates.length == 0 || anchorKey.getWindowToken() == null) {
+            return;
+        }
+        Context ctx = getContext();
+        LinearLayout strip = new LinearLayout(ctx);
+        strip.setOrientation(HORIZONTAL);
+        strip.setGravity(Gravity.CENTER);
+        int pad = dp(4);
+        strip.setPadding(pad, pad, pad, pad);
+        strip.setBackground(Ui.shape(ctx, 0xFF242424, 10, 0xFF5A5A5A));
+
+        int cellW = dp(40);
+        int cellH = dp(42);
+        for (int i = 0; i < alternates.length; i++) {
+            String label = FrozenKeymap.displayLabel(alternates[i]);
+            boolean active = i == selectedIdx;
+            TextView cell = Ui.label(ctx, label, label.length() > 3 ? 14 : 18,
+                active ? Ui.DARK : Ui.INK, true);
+            cell.setSingleLine(true);
+            cell.setGravity(Gravity.CENTER);
+            cell.setBackground(Ui.shape(ctx, active ? Ui.ACTIVE : 0xFF242424, 7, 0));
+            LayoutParams lp = new LayoutParams(cellW, cellH);
+            if (i > 0) {
+                lp.leftMargin = dp(2);
+            }
+            strip.addView(cell, lp);
+        }
+
+        int popupW = pad * 2 + alternates.length * cellW + Math.max(0, alternates.length - 1) * dp(2);
+        int popupH = pad * 2 + cellH;
+        PopupWindow popup = new PopupWindow(strip, popupW, popupH, false);
+        popup.setTouchable(false);
+        popup.setFocusable(false);
+        popup.setClippingEnabled(false);
+
+        int[] loc = new int[2];
+        anchorKey.getLocationInWindow(loc);
+        int screenW = getResources().getDisplayMetrics().widthPixels;
+        // Align index 0 directly over anchorKey so lifting without dragging selects index 0 cleanly;
+        // clamp horizontally so edge keys never clip off-screen.
+        int desiredX = loc[0] + (anchorKey.getWidth() - cellW) / 2 - pad;
+        int clampedX = Math.max(dp(4), Math.min(screenW - popupW - dp(4), desiredX));
+        int desiredY = Math.max(dp(2), loc[1] - popupH - dp(6));
+
+        try {
+            popup.showAtLocation(this, Gravity.NO_GRAVITY, clampedX, desiredY);
+            altPopup = popup;
+            altPopupStrip = strip;
+        } catch (RuntimeException ignored) {}
+    }
+
+    private void updateAltPopupSelection(int selectedIdx) {
+        if (altPopupStrip == null) {
+            return;
+        }
+        int count = altPopupStrip.getChildCount();
+        for (int i = 0; i < count; i++) {
+            View child = altPopupStrip.getChildAt(i);
+            if (child instanceof TextView) {
+                TextView tv = (TextView) child;
+                boolean active = i == selectedIdx;
+                tv.setTextColor(active ? Ui.DARK : Ui.INK);
+                tv.setBackground(Ui.shape(getContext(), active ? Ui.ACTIVE : 0xFF242424, 7, 0));
+            }
+        }
+    }
+
+    private void dismissAltPopup() {
+        if (altPopup != null) {
+            try {
+                altPopup.dismiss();
+            } catch (RuntimeException ignored) {}
+            altPopup = null;
+        }
+        altPopupStrip = null;
     }
 
     private void backspaceKey(LinearLayout row, float weight) {
-        TextView key = createKeyView(row, "⌫", getContext().getString(R.string.delete),
+        TextView key = createControlKeyView(row, "⌫", getContext().getString(R.string.delete),
             Ui.CONTROL, Ui.INK, weight);
         final int[] repeatTicks = {0};
         final Runnable repeatDelete = new Runnable() {
@@ -568,10 +853,14 @@ final class KeyboardView extends LinearLayout {
         });
         repeatTicks[0] = -1;
 
-        final int slop = dp(24);
+        final int slop = dp(14);
         key.setOnTouchListener((view, event) -> {
             switch (event.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
+                    if (activeTouchKey != null && activeTouchKey != view) {
+                        return true;
+                    }
+                    activeTouchKey = view;
                     repeatTicks[0] = 0;
                     view.setPressed(true);
                     if (view.getBackground() != null) {
@@ -583,6 +872,9 @@ final class KeyboardView extends LinearLayout {
                     view.postDelayed(repeatDelete, BACKSPACE_INITIAL_DELAY_MS);
                     return true;
                 case MotionEvent.ACTION_MOVE:
+                    if (activeTouchKey != view) {
+                        return true;
+                    }
                     float x = event.getX();
                     float y = event.getY();
                     if (x < -slop || x > view.getWidth() + slop
@@ -593,6 +885,9 @@ final class KeyboardView extends LinearLayout {
                     return true;
                 case MotionEvent.ACTION_UP:
                 case MotionEvent.ACTION_CANCEL:
+                    if (activeTouchKey == view) {
+                        activeTouchKey = null;
+                    }
                     view.removeCallbacks(repeatDelete);
                     view.setPressed(false);
                     repeatTicks[0] = -1;
@@ -644,9 +939,62 @@ final class KeyboardView extends LinearLayout {
         return Ui.dp(getContext(), value);
     }
 
-    private static boolean isMyanmarMark(String value) {
-        int first = value.codePointAt(0);
-        return first >= 0x102B && first <= 0x103E;
+    /**
+     * Lightweight single-view Frozen Keyboard key cap displaying the centered primary glyph
+     * and a subtle top-right long-press hint (e.g. patsint ◌္တ, ◌္က, ◌္ဘ or paired vowel).
+     */
+    private static final class KeyCapView extends View {
+        private final String mainText;
+        private final String hintText;
+        private final Paint mainPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint hintPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        KeyCapView(Context context, String mainText, String hintText) {
+            super(context);
+            this.mainText = mainText != null ? mainText : "";
+            this.hintText = hintText;
+            setFocusable(true);
+
+            boolean dottedMark = this.mainText.startsWith("◌");
+            boolean multiGlyph = !dottedMark && this.mainText.length() > 2;
+            float mainSp = multiGlyph ? 14f : (dottedMark ? 17.5f : 19.5f);
+            mainPaint.setColor(Ui.INK);
+            mainPaint.setTextAlign(Paint.Align.CENTER);
+            mainPaint.setTypeface(Typeface.DEFAULT);
+            mainPaint.setTextSize(TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_SP, mainSp, context.getResources().getDisplayMetrics()));
+
+            hintPaint.setColor(0x9ECFCFCF);
+            hintPaint.setTextAlign(Paint.Align.RIGHT);
+            hintPaint.setTypeface(Typeface.DEFAULT);
+            hintPaint.setTextSize(TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_SP, 9.0f, context.getResources().getDisplayMetrics()));
+        }
+
+        @Override
+        public void onInitializeAccessibilityNodeInfo(AccessibilityNodeInfo info) {
+            super.onInitializeAccessibilityNodeInfo(info);
+            info.setClassName(android.widget.Button.class.getName());
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float w = getWidth();
+            float h = getHeight();
+            float density = getResources().getDisplayMetrics().density;
+
+            if (hintText != null && !hintText.isEmpty()) {
+                Paint.FontMetrics hfm = hintPaint.getFontMetrics();
+                float hx = w - 3.2f * density;
+                float hy = 2.2f * density - hfm.ascent * 0.88f;
+                canvas.drawText(hintText, hx, hy, hintPaint);
+            }
+
+            Paint.FontMetrics fm = mainPaint.getFontMetrics();
+            float cy = h * 0.54f - (fm.ascent + fm.descent) * 0.5f;
+            canvas.drawText(mainText, w * 0.5f, cy, mainPaint);
+        }
     }
 
     private static final class MicButton extends View {

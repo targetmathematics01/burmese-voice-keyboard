@@ -1,0 +1,88 @@
+plugins {
+    id 'com.android.application'
+}
+
+def keystoreProps = new Properties()
+def keystorePropsFile = rootProject.file('keystore.properties')
+if (keystorePropsFile.isFile()) {
+    keystorePropsFile.withInputStream { keystoreProps.load(it) }
+}
+
+def uploadStorePath = keystoreProps.getProperty('storeFile') ?: System.getenv('ANDROID_KEYSTORE_PATH')
+def localDebugStore = rootProject.file('build/signing.p12')
+
+android {
+    namespace 'com.yadanar.burmesekeyboard'
+    compileSdk 35
+    buildToolsVersion '36.0.0'
+
+    defaultConfig {
+        applicationId 'com.yadanar.burmesekeyboard'
+        minSdk 26
+        targetSdk 35
+        versionCode 28
+        versionName '0.5.21'
+
+        ndk {
+            abiFilters 'arm64-v8a', 'x86_64'
+        }
+    }
+
+    assetPacks = [':nara_pack']
+
+    androidResources {
+        noCompress += ['onnx', 'lm']
+    }
+
+    sourceSets {
+        main {
+            jniLibs.srcDirs = ['../third-party/raj']
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_11
+        targetCompatibility JavaVersion.VERSION_11
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = false
+        }
+    }
+
+    signingConfigs {
+        release {
+            if (uploadStorePath) {
+                storeFile rootProject.file(uploadStorePath)
+                storePassword keystoreProps.getProperty('storePassword') ?: System.getenv('ANDROID_KEYSTORE_PASSWORD')
+                keyAlias keystoreProps.getProperty('keyAlias') ?: System.getenv('ANDROID_KEY_ALIAS')
+                keyPassword keystoreProps.getProperty('keyPassword') ?: System.getenv('ANDROID_KEY_PASSWORD')
+            } else if (localDebugStore.isFile()) {
+                storeFile localDebugStore
+                storeType 'PKCS12'
+                storePassword 'android-local-testing'
+                keyAlias 'burmese-voice-keyboard'
+                keyPassword 'android-local-testing'
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            if (signingConfigs.release.storeFile != null) {
+                signingConfig signingConfigs.release
+            }
+        }
+        debug {
+            if (signingConfigs.release.storeFile != null) {
+                signingConfig signingConfigs.release
+            }
+        }
+    }
+}
+
+dependencies {
+    implementation files('../third-party/onnxruntime-android-1.23.2.aar')
+}

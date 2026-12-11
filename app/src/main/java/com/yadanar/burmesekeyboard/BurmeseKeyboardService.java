@@ -29,7 +29,7 @@ public final class BurmeseKeyboardService extends InputMethodService
         renderVoice();
     };
     private static final String PREFS = "burmese_keyboard";
-    private static final String KEY_BURMESE_KEYMAP = "burmese_keymap";
+    private static final String KEY_BURMESE_KEYMAP = "frozen_keymap_v2";
 
     private KeyboardView keyboard;
     private OfflineVoice voice;
@@ -188,7 +188,7 @@ public final class BurmeseKeyboardService extends InputMethodService
         boolean composeBurmese = language == KeyboardView.Layout.BURMESE && !symbols
             && !" ".equals(text) && !"၊".equals(text) && !"။".equals(text);
         if (composeBurmese) {
-            CharSequence rawBefore = editor.getTextBeforeCursor(16, 0);
+            CharSequence rawBefore = editor.getTextBeforeCursor(24, 0);
             BurmeseComposer.Edit edit = BurmeseComposer.applyTap(
                 burmeseMode, rawBefore != null ? rawBefore.toString() : "", text);
             if (edit.deleteChars > 0) {
@@ -200,7 +200,17 @@ public final class BurmeseKeyboardService extends InputMethodService
                 editor.commitText(edit.commitText, 1);
             }
         } else {
-            editor.commitText(text, 1);
+            CharSequence rawBefore = editor.getTextBeforeCursor(6, 0);
+            int dangling = BurmeseComposer.trailingDanglingGuardLength(
+                rawBefore != null ? rawBefore.toString() : "");
+            if (dangling > 0) {
+                editor.beginBatchEdit();
+                editor.deleteSurroundingText(dangling, 0);
+                editor.commitText(text, 1);
+                editor.endBatchEdit();
+            } else {
+                editor.commitText(text, 1);
+            }
         }
         clearOneShotShift(text);
         refreshSuggestions();

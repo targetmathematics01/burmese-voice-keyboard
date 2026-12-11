@@ -63,4 +63,14 @@
     <string name="ai_remove">Key ဖျက်မည်</string>
     <string name="ai_ok">Gemini အလုပ်လုပ်ပါသည် ✓</string>
     <string name="ai_failed">Gemini သုံး၍ မရပါ</string>
+    <string name="update_btn">Update</string>
+    <string name="update_new_btn">Update ●</string>
+    <string name="update_available_title">ဗားရှင်းအသစ် ထွက်ရှိထားပါသည် (%1$s)</string>
+    <string name="update_install_btn">ဒေါင်းလုဒ်ဆွဲ၍ တင်မည်</string>
+    <string name="update_ready_install_btn">ယခု တင်မည်</string>
+    <string name="update_up_to_date_title">နောက်ဆုံးထွက် ဗားရှင်းဖြစ်ပါသည် ✓</string>
+    <string name="update_up_to_date_body">လက်ရှိ အသုံးပြုနေသော ဗားရှင်း (v%1$s) သည် နောက်ဆုံးထွက် ဗားရှင်းဖြစ်ပါသည်။</string>
+    <string name="update_failed_title">Update စစ်ဆေး/ဒေါင်းလုဒ် မအောင်မြင်ပါ</string>
+    <string name="update_allow_install_title">App Update တင်ခွင့် ပြုပေးပါ</string>
+    <string name="update_allow_install_body">ဒေါင်းလုဒ်ဆွဲပြီးသော ဗားရှင်းအသစ်ကို တင်နိုင်ရန် ဤ App အား Install unknown apps ခွင့်ပြုချက် ဖွင့်ပေးပါ။</string>
 </resources>
