@@ -35,10 +35,13 @@ final class BurmeseComposer {
         if (beforeCursor == null || beforeCursor.isEmpty()) {
             return 1;
         }
-        if (beforeCursor.endsWith(UNBOUND_RA_E)) {
+        if (beforeCursor.endsWith(UNBOUND_RA_E)
+                || beforeCursor.endsWith(toDisplayGuard(UNBOUND_RA_E))) {
             return UNBOUND_RA_E.length();
         }
-        if (beforeCursor.endsWith(UNBOUND_E) || beforeCursor.endsWith(UNBOUND_RA)) {
+        if (beforeCursor.endsWith(UNBOUND_E) || beforeCursor.endsWith(UNBOUND_RA)
+                || beforeCursor.endsWith(toDisplayGuard(UNBOUND_E))
+                || beforeCursor.endsWith(toDisplayGuard(UNBOUND_RA))) {
             return 2;
         }
         int len = beforeCursor.length();
@@ -49,7 +52,7 @@ final class BurmeseComposer {
     }
 
     /**
-     * Returns how many trailing UTF-16 units of an unbound pre-base ြ guard (ZWNJ+ြ or ZWNJ+ြ+ေ)
+     * Returns how many trailing UTF-16 units of an unbound pre-base ြ guard (ZWNJ/dotted-circle+ြ or +ြ+ေ)
      * should be stripped before committing whitespace, ၊, ။, or newline so an accidental edge tap
      * on ြ never leaves a stray ြ before punctuation or space.
      */
@@ -57,13 +60,45 @@ final class BurmeseComposer {
         if (beforeCursor == null || beforeCursor.isEmpty()) {
             return 0;
         }
-        if (beforeCursor.endsWith(UNBOUND_RA_E)) {
+        if (beforeCursor.endsWith(UNBOUND_RA_E)
+                || beforeCursor.endsWith(toDisplayGuard(UNBOUND_RA_E))) {
             return UNBOUND_RA_E.length();
         }
-        if (beforeCursor.endsWith(UNBOUND_RA)) {
+        if (beforeCursor.endsWith(UNBOUND_RA)
+                || beforeCursor.endsWith(toDisplayGuard(UNBOUND_RA))) {
             return UNBOUND_RA.length();
         }
         return 0;
+    }
+
+    /**
+     * Returns the length of any trailing unbound pre-base guard in {@code text}:
+     * {@code ZWNJ+ြ+ေ}, {@code ZWNJ+ြ}, {@code ZWNJ+ေ}, or pending {@code ZWNJ+ေ+C+္}.
+     */
+    static int trailingGuardLength(String text) {
+        if (text == null || text.isEmpty()) {
+            return 0;
+        }
+        int len = text.length();
+        if (text.endsWith(UNBOUND_RA_E)) {
+            return UNBOUND_RA_E.length();
+        }
+        if (text.endsWith(UNBOUND_E) || text.endsWith(UNBOUND_RA)) {
+            return 2;
+        }
+        if (len >= 4 && text.charAt(len - 1) == '\u1039' && isBaseConsonant(text.charAt(len - 2))
+                && text.charAt(len - 3) == '\u1031' && text.charAt(len - 4) == '\u200C') {
+            return 4;
+        }
+        return 0;
+    }
+
+    /** Converts internal pre-base guard markers into visible dotted-circle composing previews. */
+    static String toDisplayGuard(String guard) {
+        if (guard == null || guard.isEmpty()) {
+            return "";
+        }
+        return guard.replace('\u200C', '\u25CC');
     }
 
     static Edit applyTap(Mode mode, String beforeCursor, String key) {
@@ -79,7 +114,7 @@ final class BurmeseComposer {
         return new Edit(deleteChars, commitText);
     }
 
-    private static String extractEditableTail(String before) {
+    static String extractEditableTail(String before) {
         int end = before.length();
         int minStart = Math.max(0, end - 24);
         int start = end;
@@ -95,7 +130,7 @@ final class BurmeseComposer {
         return before.substring(start, end);
     }
 
-    private static String compose(Mode mode, String segment, String key) {
+    static String compose(Mode mode, String segment, String key) {
         boolean zawcode = mode == Mode.ZAWCODE;
 
         if (KINZI.equals(key)) {
@@ -676,7 +711,7 @@ final class BurmeseComposer {
         }
     }
 
-    private static int commonPrefixLength(String a, String b) {
+    static int commonPrefixLength(String a, String b) {
         int max = Math.min(a.length(), b.length());
         int i = 0;
         while (i < max && a.charAt(i) == b.charAt(i)) {

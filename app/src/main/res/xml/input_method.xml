@@ -1,6 +1,9 @@
 <input-method xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
     android:settingsActivity="com.yadanar.burmesekeyboard.SetupActivity"
-    android:supportsSwitchingToNextInputMethod="true">
+    android:supportsSwitchingToNextInputMethod="true"
+    android:suppressesSpellChecker="true"
+    tools:targetApi="31">
     <subtype android:label="@string/burmese"
         android:imeSubtypeLocale="my_MM"
         android:languageTag="my-MM"

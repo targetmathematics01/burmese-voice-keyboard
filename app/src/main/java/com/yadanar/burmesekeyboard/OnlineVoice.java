@@ -514,7 +514,7 @@ final class OnlineVoice {
                                 : (heardSpeech ? DirectError.NO_TEXT : DirectError.EMPTY));
                         }
                     };
-                    main.postDelayed(stopTimeoutTask, 4_000L);
+                    main.postDelayed(stopTimeoutTask, 1_800L);
                 });
             }
         }
@@ -741,8 +741,8 @@ final class OnlineVoice {
                 if (usedSegmented) {
                     // GoogleTTSRecognitionService reads these with Intent.getIntExtra() — passing Long
                     // throws ClassCastException internally and causes it to ignore EXTRA_SEGMENTED_SESSION!
-                    intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 4000);
-                    intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1500);
+                    intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2000);
+                    intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 800);
                     intent.putExtra(
                         RecognizerIntent.EXTRA_SEGMENTED_SESSION,
                         RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS);
@@ -1209,7 +1209,7 @@ final class OnlineVoice {
         }
     }
 
-    private boolean isOnlineValidated() {
+    boolean isOnlineValidated() {
         try {
             ConnectivityManager cm = appContext.getSystemService(ConnectivityManager.class);
             if (cm == null) {

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<spell-checker xmlns:android="http://schemas.android.com/apk/res/android"
+    android:label="@string/spellchecker_name"
+    android:settingsActivity="com.yadanar.burmesekeyboard.SetupActivity">
+    <subtype
+        android:label="@string/burmese"
+        android:subtypeLocale="my_MM" />
+    <subtype
+        android:label="@string/spellchecker_english"
+        android:subtypeLocale="en_US" />
+    <subtype
+        android:label="@string/spellchecker_english_uk"
+        android:subtypeLocale="en_GB" />
+    <subtype
+        android:label="@string/spellchecker_english"
+        android:subtypeLocale="en" />
+</spell-checker>

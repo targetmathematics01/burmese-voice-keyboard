@@ -3,6 +3,7 @@ package com.yadanar.burmesekeyboard;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Typeface;
@@ -15,6 +16,8 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.inputmethod.InputMethodManager;
+import android.view.textservice.SpellCheckerInfo;
+import android.view.textservice.TextServicesManager;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -35,6 +38,7 @@ public final class SetupActivity extends Activity {
     private TextView rajChip;
     private TextView aiChip;
     private TextView updateChip;
+    private TextView spellStrip;
     private volatile boolean rajDownloading;
     private final AtomicBoolean rajCancel = new AtomicBoolean(false);
     private volatile boolean updateChecking;
@@ -121,6 +125,17 @@ public final class SetupActivity extends Activity {
         TextView licenses = Ui.label(this, getString(R.string.setup_licenses), 10, Ui.MUTED, true);
         Ui.action(licenses, Ui.CONTROL, 7, 0, this::showLicenses);
         header.addView(licenses, new LinearLayout.LayoutParams(dp(52), dp(28)));
+
+        spellStrip = Ui.label(this, "", 11, Ui.MUTED, false);
+        spellStrip.setSingleLine(true);
+        spellStrip.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        spellStrip.setPadding(dp(10), 0, dp(10), 0);
+        Ui.action(spellStrip, Ui.CONTROL, 7, 0, this::onSpellStripClicked);
+        LinearLayout.LayoutParams spellParams = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(26));
+        spellParams.topMargin = dp(5);
+        content.addView(spellStrip, spellParams);
+        refreshSpellStrip();
 
         // Full-height input box stretched all the way down flush to the top of the keyboard
         practice = new EditText(this);
@@ -209,6 +224,7 @@ public final class SetupActivity extends Activity {
         super.onResume();
         refreshRajChip();
         refreshUpdateChip();
+        refreshSpellStrip();
         if (pendingInstallApk != null && pendingInstallApk.isFile()
                 && getPackageManager().canRequestPackageInstalls()) {
             File apk = pendingInstallApk;
@@ -475,9 +491,55 @@ public final class SetupActivity extends Activity {
         input.setHint(hasKey ? R.string.ai_key_saved_hint : R.string.ai_key_hint);
         input.setSingleLine(true);
         LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(20), dp(4), dp(20), 0);
         box.addView(input, new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout speedRow = new LinearLayout(this);
+        speedRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams speedRowParams = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(32));
+        speedRowParams.topMargin = dp(10);
+        box.addView(speedRow, speedRowParams);
+
+        String[] modes = {
+            GeminiCorrector.SPEED_FAST,
+            GeminiCorrector.SPEED_BALANCED,
+            GeminiCorrector.SPEED_ACCURATE
+        };
+        int[] labels = {
+            R.string.ai_speed_fast,
+            R.string.ai_speed_balanced,
+            R.string.ai_speed_accurate
+        };
+        TextView[] pills = new TextView[modes.length];
+        Runnable refreshSpeedPills = () -> {
+            String cur = GeminiCorrector.normalizeSpeedMode(
+                prefs.getString(GeminiCorrector.PREF_SPEED_MODE, GeminiCorrector.SPEED_BALANCED));
+            for (int i = 0; i < modes.length; i++) {
+                boolean selected = cur.equals(modes[i]);
+                pills[i].setTextColor(selected ? Ui.DARK : Ui.INK);
+                pills[i].setBackground(Ui.shape(
+                    this, selected ? Ui.ACTIVE : Ui.CONTROL, 7, selected ? Ui.EDGE : 0));
+            }
+        };
+        for (int i = 0; i < modes.length; i++) {
+            final String chosenMode = modes[i];
+            TextView pill = Ui.label(this, getString(labels[i]), 11, Ui.INK, true);
+            Ui.action(pill, Ui.CONTROL, 7, 0, () -> {
+                prefs.edit().putString(GeminiCorrector.PREF_SPEED_MODE, chosenMode).apply();
+                refreshSpeedPills.run();
+            });
+            LinearLayout.LayoutParams pp = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.MATCH_PARENT, 1f);
+            if (i + 1 < modes.length) {
+                pp.rightMargin = dp(6);
+            }
+            speedRow.addView(pill, pp);
+            pills[i] = pill;
+        }
+        refreshSpeedPills.run();
         AlertDialog.Builder dialog = new AlertDialog.Builder(this)
             .setTitle(R.string.ai_title)
             .setMessage(R.string.ai_body)
@@ -536,6 +598,57 @@ public final class SetupActivity extends Activity {
                     .show();
             });
         }, "GeminiKeyTest").start();
+    }
+
+    private void refreshSpellStrip() {
+        if (spellStrip == null) {
+            return;
+        }
+        int label = R.string.spell_status_legacy;
+        int textColor = Ui.MUTED;
+        int fill = Ui.CONTROL;
+        if (Build.VERSION.SDK_INT >= 31) {
+            TextServicesManager tsm = getSystemService(TextServicesManager.class);
+            if (tsm == null || !tsm.isSpellCheckerEnabled()) {
+                label = R.string.spell_status_off;
+                textColor = Ui.DARK;
+                fill = Ui.ACTIVE;
+            } else {
+                SpellCheckerInfo current = tsm.getCurrentSpellCheckerInfo();
+                if (current != null && getPackageName().equals(current.getPackageName())) {
+                    label = R.string.spell_status_ours;
+                    textColor = Ui.DARK;
+                    fill = Ui.ACTIVE;
+                } else {
+                    label = R.string.spell_status_system_on;
+                    textColor = Ui.INK;
+                }
+            }
+        }
+        spellStrip.setText(label);
+        spellStrip.setTextColor(textColor);
+        spellStrip.setBackground(Ui.shape(this, fill, 7, 0));
+    }
+
+    private void onSpellStripClicked() {
+        new AlertDialog.Builder(this)
+            .setTitle(R.string.spell_dialog_title)
+            .setMessage(R.string.spell_dialog_body)
+            .setPositiveButton(R.string.spell_open_settings, (d, w) -> openSpellCheckerSettings())
+            .setNegativeButton(android.R.string.cancel, null)
+            .show();
+    }
+
+    private void openSpellCheckerSettings() {
+        for (String action : new String[]{
+                "android.settings.SPELL_CHECKER_SETTINGS",
+                Settings.ACTION_INPUT_METHOD_SETTINGS,
+                Settings.ACTION_SETTINGS}) {
+            try {
+                startActivity(new Intent(action));
+                return;
+            } catch (ActivityNotFoundException | SecurityException ignored) {}
+        }
     }
 
     private void showLicenses() {

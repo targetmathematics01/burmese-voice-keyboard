@@ -15,6 +15,7 @@
     <string name="mic_cancel">အသံရိုက်ခြင်း ပယ်ဖျက်ရန်</string>
     <string name="cancel">ပယ်ဖျက်</string>
     <string name="shift">အပိုအက္ခရာများ</string>
+    <string name="symbols_page">သင်္ကေတ စာမျက်နှာ ပြောင်းရန်</string>
     <string name="delete">ဖျက်ရန်</string>
     <string name="space">စပေ့စ်</string>
     <string name="enter">စာကြောင်းအသစ်</string>
@@ -73,4 +74,17 @@
     <string name="update_failed_title">Update စစ်ဆေး/ဒေါင်းလုဒ် မအောင်မြင်ပါ</string>
     <string name="update_allow_install_title">App Update တင်ခွင့် ပြုပေးပါ</string>
     <string name="update_allow_install_body">ဒေါင်းလုဒ်ဆွဲပြီးသော ဗားရှင်းအသစ်ကို တင်နိုင်ရန် ဤ App အား Install unknown apps ခွင့်ပြုချက် ဖွင့်ပေးပါ။</string>
+    <string name="spellchecker_name">မြန်မာစာ Spell Checker (အနီကြောင်းပိတ်)</string>
+    <string name="spellchecker_english">English (US)</string>
+    <string name="spellchecker_english_uk">English (UK)</string>
+    <string name="spell_status_off">✓ စာလုံးပေါင်းစစ် (ပိတ်ပြီး) · အနီကြောင်းမတက်</string>
+    <string name="spell_status_ours">✓ မြန်မာစာ Spell Check သုံးနေသည်</string>
+    <string name="spell_status_system_on">Spell Check ဖွင့်ထားသည် · အနီကြောင်းပိတ်ရန် ▸</string>
+    <string name="spell_status_legacy">စာလုံးပေါင်း အနီကြောင်း ပိတ်ရန် / ပြင်ရန် ▸</string>
+    <string name="spell_dialog_title">စာလုံးပေါင်း အနီကြောင်း ပိတ်ရန်</string>
+    <string name="spell_dialog_body">Android 12 နှင့်အထက်တွင် ဤကီးဘုတ်သုံးနေစဉ် System Spell Checker ကို အလိုအလျောက် ပိတ်ပေးထားပါသည်။\n\nစာဟောင်းများ သို့မဟုတ် ဖုန်း Settings ထဲမှ အနီကြောင်းနှင့် auto-select popup ကို အပြီးပိတ်လိုပါက အောက်ပါခလုတ်ဖြင့် Settings ဖွင့်၍ Spell checker ကို Off (ပိတ်) နိုင်ပါသည် (သို့မဟုတ် မြန်မာစာ Spell Checker ကို ရွေးနိုင်ပါသည်)။\n\nSpacebar ပေါ် ဘယ်/ညာ ပွတ်ဆွဲ၍လည်း Cursor ရွှေ့နိုင်ပါသည်။</string>
+    <string name="spell_open_settings">Settings ဖွင့်မည်</string>
+    <string name="ai_speed_fast">အမြန်</string>
+    <string name="ai_speed_balanced">မှန်+မြန်</string>
+    <string name="ai_speed_accurate">အတိအကျ</string>
 </resources>

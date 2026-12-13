@@ -40,6 +40,23 @@ final class OfflineVoice {
         private OrtSession.RunOptions running;
         private RajSpeech.CancelToken rajCancel;
         private OnlineVoice.DirectMicSession directMic;
+        private GeminiCorrector.StreamHandle geminiStream;
+
+        synchronized void attachGeminiStream(GeminiCorrector.StreamHandle stream) {
+            if (cancelled) {
+                if (stream != null) {
+                    stream.cancel();
+                }
+                return;
+            }
+            this.geminiStream = stream;
+        }
+
+        synchronized void detachGeminiStream(GeminiCorrector.StreamHandle stream) {
+            if (this.geminiStream == stream) {
+                this.geminiStream = null;
+            }
+        }
 
         synchronized void attachDirectMic(OnlineVoice.DirectMicSession session) {
             if (cancelled) {
@@ -68,6 +85,10 @@ final class OfflineVoice {
         synchronized void cancel() {
             cancelled = true;
             stopRequested = true;
+            if (geminiStream != null) {
+                geminiStream.cancel();
+                geminiStream = null;
+            }
             if (directMic != null) {
                 directMic.cancel();
                 directMic = null;
@@ -119,13 +140,13 @@ final class OfflineVoice {
     private static final int PRE_ROLL_FRAMES = 22; // 440 ms pre-speech buffer
     private static final int MIN_SPEECH_FRAMES = 3; // 60 ms onset confirmation
     private static final int MIN_VALID_PHRASE_SAMPLES = RATE / 5; // 200 ms minimum voiced speech
-    private static final int SHORT_PHRASE_SILENCE_FRAMES = 52; // < 4 s phrase: 1.04 s pause ends it
-    private static final int MID_PHRASE_SILENCE_FRAMES = 36; // 4-8 s phrase: 0.72 s pause
-    private static final int LONG_PHRASE_SILENCE_FRAMES = 26; // > 8 s phrase: 0.52 s pause (keeps clause intact)
-    private static final int SOFT_PHRASE_SAMPLES = RATE * 11; // > 11 s: commit on any 120 ms gap
+    private static final int SHORT_PHRASE_SILENCE_FRAMES = 38; // < 4 s phrase: 0.76 s pause ends it (> 400 ms tail)
+    private static final int MID_PHRASE_SILENCE_FRAMES = 28; // 4-8 s phrase: 0.56 s pause
+    private static final int LONG_PHRASE_SILENCE_FRAMES = 24; // > 8 s phrase: 0.48 s pause (safely > 400 ms tail)
+    private static final int SOFT_PHRASE_SAMPLES = RATE * 8; // > 8 s: commit cleanly on 120 ms gap
     private static final int RETAINED_SILENCE_SAMPLES = RATE * 2 / 5; // 400 ms tail padding
     private static final int WAIT_INITIAL_SPEECH_FRAMES = 400; // 8.0 s initial wait
-    private static final int WAIT_NEXT_PHRASE_FRAMES = 110; // +2.2 s after a committed phrase
+    private static final int WAIT_NEXT_PHRASE_FRAMES = 75; // +1.5 s after a committed phrase
     private static final int MAX_PHRASE_SAMPLES = RATE * 18; // hard cap; continues seamlessly into next phrase
     private static final int MAX_SESSION_FRAMES = 3_000; // 60 s continuous session cap
     private static final long IDLE_RELEASE_MS = 120_000L;
@@ -150,6 +171,7 @@ final class OfflineVoice {
     private final OnlineVoice online;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final ExecutorService warmupWorker = Executors.newSingleThreadExecutor();
     private final Runnable releaseIdleModel = () -> worker.execute(this::unloadModel);
     private VoicePolisher polisher;
     private NaraSpeech model;
@@ -171,8 +193,11 @@ final class OfflineVoice {
     }
 
     EngineMode activeEngineHint() {
+        if (isGeminiConfigured() && online.isOnlineValidated()) {
+            return EngineMode.GEMINI_ONLINE;
+        }
         if (online.isDirectMicReady()) {
-            return isGeminiConfigured() ? EngineMode.GEMINI_ONLINE : EngineMode.GOOGLE_ONLINE;
+            return EngineMode.GOOGLE_ONLINE;
         }
         return RajSpeech.isCpuSupported() && RajAssets.findReadyDirectory(appContext) != null
             ? EngineMode.RAJ_OFFLINE : EngineMode.NARA_OFFLINE;
@@ -185,13 +210,19 @@ final class OfflineVoice {
     void warmUp() {
         online.probeSupportAsync();
         main.removeCallbacks(releaseIdleModel);
-        if (!worker.isShutdown()) {
-            worker.execute(() -> {
+        if (!warmupWorker.isShutdown()) {
+            warmupWorker.execute(() -> {
                 try {
                     ensurePolisher();
+                    if (online.isOnlineValidated() && isGeminiConfigured()) {
+                        android.content.SharedPreferences prefs =
+                            appContext.getSharedPreferences(GeminiCorrector.PREFS, Context.MODE_PRIVATE);
+                        GeminiCorrector.upgradeAudioModelsIfNeeded(prefs);
+                        GeminiCorrector.preconnect(prefs.getString(GeminiCorrector.PREF_KEY, ""));
+                    }
                     // Keep heavyweight local models unloaded while online voice is active;
                     // pre-warm Raj/Nara immediately when offline so local dictation is instant.
-                    if (!online.isDirectMicReady()) {
+                    if (!online.isDirectMicReady() && !isGeminiConfigured()) {
                         File rajDir = RajSpeech.isCpuSupported() ? RajAssets.findReadyDirectory(appContext) : null;
                         if (rajDir != null) {
                             ensureRaj(rajDir);
@@ -270,8 +301,8 @@ final class OfflineVoice {
             }
         }
 
-        // Mode A (Online + Gemini key: direct WAV audio to Gemini) or Mode C (Offline: Raj/Nara).
-        final boolean useGeminiAudio = isGeminiConfigured() && online.isDirectMicReady();
+        // Mode A (Online + Gemini key: direct WAV/AAC audio to Gemini) or Mode C (Offline: Raj/Nara).
+        final boolean useGeminiAudio = isGeminiConfigured() && online.isOnlineValidated();
         BlockingQueue<CapturedSegment> segments = new LinkedBlockingQueue<>();
         final boolean[] captureFailed = {false};
         final boolean[] hadAudioFrames = {false};
@@ -316,6 +347,7 @@ final class OfflineVoice {
     void close() {
         online.unregisterNetworkListener();
         main.removeCallbacks(releaseIdleModel);
+        warmupWorker.shutdown();
         worker.execute(this::unloadModel);
         worker.shutdown();
     }
@@ -371,7 +403,9 @@ final class OfflineVoice {
                                          BlockingQueue<CapturedSegment> segments, boolean[] captureFailed,
                                          boolean[] hadAudioFrames, boolean useGeminiAudio, Listener listener)
             throws IOException, JSONException, OrtException {
-        ensurePolisher();
+        if (!useGeminiAudio) {
+            ensurePolisher();
+        }
         DictationContext rollingContext = initialContext != null ? initialContext : DictationContext.EMPTY;
         boolean producedAnyText = false;
         boolean sawAnySegment = false;
@@ -394,30 +428,45 @@ final class OfflineVoice {
             }
             String text = null;
             boolean geminiHeardSilence = false;
+            boolean geminiSentForSegment = false;
             File rajDir = RajSpeech.isCpuSupported() ? RajAssets.findReadyDirectory(appContext) : null;
             boolean hasRaj = rajDir != null;
 
-            // 0. Online + Gemini key: send compressed AAC audio directly to Gemini Flash
-            //    (with automatic Flash-Lite fallback on 429) for full Burmese+English context accuracy.
-            if (useGeminiAudio && !session.cancelled && online.isDirectMicReady()) {
+            // 0. Online + Gemini key: stream compressed AAC audio directly to Gemini Flash
+            //    (thinking capped per speed mode, automatic Flash-Lite fallback on 429).
+            if (useGeminiAudio && !session.cancelled && online.isOnlineValidated()) {
                 android.content.SharedPreferences prefs =
                     appContext.getSharedPreferences(GeminiCorrector.PREFS, Context.MODE_PRIVATE);
-                GeminiCorrector.upgradeAudioModelsIfNeeded(prefs);
                 String gKey = prefs.getString(GeminiCorrector.PREF_KEY, "");
                 String gModel = prefs.getString(GeminiCorrector.PREF_MODEL, "");
                 String gFallback = prefs.getString(GeminiCorrector.PREF_FALLBACK_MODEL, "");
+                String gSpeed = prefs.getString(GeminiCorrector.PREF_SPEED_MODE, GeminiCorrector.SPEED_BALANCED);
                 if (!gKey.isEmpty() && !gModel.isEmpty()) {
+                    geminiSentForSegment = true;
                     post(session, () -> listener.onProcessing(R.string.voice_processing_gemini));
                     long t0 = System.currentTimeMillis();
-                    String rawGemini = GeminiCorrector.transcribeAudio(
-                        gKey, gModel, gFallback, rollingContext.rawBefore, audio, RATE,
-                        rollingContext.burmeseKeyboard, 20_000);
+                    GeminiCorrector.StreamHandle streamHandle = new GeminiCorrector.StreamHandle();
+                    session.attachGeminiStream(streamHandle);
+                    String rawGemini;
+                    try {
+                        rawGemini = GeminiCorrector.transcribeAudioStreaming(
+                            gKey, gModel, gFallback, gSpeed, rollingContext.rawBefore,
+                            audio, RATE, rollingContext.burmeseKeyboard, 10_000, streamHandle,
+                            partial -> post(session, () -> listener.onPartialText(partial)),
+                            () -> session.cancelled);
+                    } finally {
+                        session.detachGeminiStream(streamHandle);
+                    }
+                    if (session.cancelled) {
+                        return;
+                    }
                     long ms = System.currentTimeMillis() - t0;
-                    if (rawGemini != null && !session.cancelled) {
+                    if (rawGemini != null) {
                         if (rawGemini.isEmpty()) {
                             geminiHeardSilence = true;
                             Log.i("BurmeseDictation", "Gemini Direct Audio (" + ms + " ms): [silence]");
                         } else {
+                            ensurePolisher();
                             String polished = polisher.polish(MixedSpeechFixer.fix(rawGemini), rollingContext).trim();
                             if (hasRecognizedText(polished)) {
                                 text = polished;
@@ -427,6 +476,14 @@ final class OfflineVoice {
                         }
                     }
                 }
+            }
+
+            if (session.cancelled) {
+                return;
+            }
+            boolean allowFallbackAi = !geminiSentForSegment;
+            if (!hasRecognizedText(text) && !geminiHeardSilence) {
+                ensurePolisher();
             }
 
             // 1. Online fallback (only if Gemini Audio unavailable/failed): Google SpeechRecognizer.
@@ -474,7 +531,9 @@ final class OfflineVoice {
                             "OnlineVoice returned non-Burmese text on Burmese layout ("
                             + onlineRaw + "), routing to bilingual Raj AI");
                     } else {
-                        String fixed = aiCorrect(rollingContext, MixedSpeechFixer.fix(onlineRaw), alternatives);
+                        String fixed = allowFallbackAi
+                            ? aiCorrect(rollingContext, MixedSpeechFixer.fix(onlineRaw), alternatives)
+                            : MixedSpeechFixer.fix(onlineRaw);
                         String polished = polisher.polish(fixed, rollingContext).trim();
                         if (hasRecognizedText(polished)) {
                             text = polished;
@@ -508,8 +567,10 @@ final class OfflineVoice {
                         if (!hasRecognizedText(rawRaj) || session.cancelled) {
                             continue;
                         }
-                        String piece = polisher.polish(
-                            aiCorrect(rollingContext, MixedSpeechFixer.fix(rawRaj), null), rollingContext).trim();
+                        String candidateText = allowFallbackAi
+                            ? aiCorrect(rollingContext, MixedSpeechFixer.fix(rawRaj), null)
+                            : MixedSpeechFixer.fix(rawRaj);
+                        String piece = polisher.polish(candidateText, rollingContext).trim();
                         if (!hasRecognizedText(piece)) {
                             continue;
                         }
@@ -591,7 +652,7 @@ final class OfflineVoice {
         }
         long t0 = System.currentTimeMillis();
         String fixed = GeminiCorrector.correct(key, model, ctx != null ? ctx.rawBefore : "",
-            text, alternatives, 3_500);
+            text, alternatives, 2_200);
         long ms = System.currentTimeMillis() - t0;
         if (fixed == null) {
             Log.i("BurmeseDictation", "Gemini unavailable (" + ms + " ms), kept: " + text);

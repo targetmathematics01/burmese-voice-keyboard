@@ -6,9 +6,11 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -19,6 +21,8 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -34,11 +38,17 @@ final class GeminiCorrector {
     static final String PREF_MODEL = "gemini_model";
     static final String PREF_FALLBACK_MODEL = "gemini_fallback_model";
     static final String PREF_AUDIO_UPGRADED = "gemini_audio_v2";
+    static final String PREF_SPEED_MODE = "gemini_speed_mode";
+    static final String SPEED_BALANCED = "balanced";
+    static final String SPEED_FAST = "fast";
+    static final String SPEED_ACCURATE = "accurate";
     private static final String TAG = "BurmeseDictation";
     private static final String BASE = "https://generativelanguage.googleapis.com/v1beta/";
     private static final Set<String> thinkingConfigRejectedModels = ConcurrentHashMap.newKeySet();
     private static final ConcurrentHashMap<String, Long> quotaCooldownUntilMs = new ConcurrentHashMap<>();
     private static final long QUOTA_COOLDOWN_MS = 10 * 60_000L; // 10 min fallback on 429
+    private static final long PRECONNECT_COOLDOWN_MS = 60_000L;
+    private static volatile long lastPreconnectAtMs;
 
     private static final String SYSTEM =
         "You fix speech-recognition errors in Burmese (Myanmar) dictation that may mix Burmese and English.\n"
@@ -71,6 +81,50 @@ final class GeminiCorrector {
         + "Do not summarize, paraphrase, censor, or explain.\n"
         + "6. Silence: if the audio has only silence, breathing, or background noise with no intelligible speech, output nothing.\n"
         + "Output ONLY the final transcribed text — no quotes, labels, timestamps, or markdown.";
+
+    interface PartialListener {
+        void onPartial(String partialText);
+    }
+
+    static final class StreamHandle {
+        private final AtomicReference<HttpURLConnection> activeConn = new AtomicReference<>(null);
+        private volatile boolean aborted;
+
+        void attach(HttpURLConnection conn) {
+            activeConn.set(conn);
+            if (aborted && conn != null) {
+                activeConn.compareAndSet(conn, null);
+                try {
+                    conn.disconnect();
+                } catch (RuntimeException ignored) {}
+            }
+        }
+
+        void detach(HttpURLConnection conn) {
+            activeConn.compareAndSet(conn, null);
+        }
+
+        void cancel() {
+            aborted = true;
+            HttpURLConnection conn = activeConn.getAndSet(null);
+            if (conn != null) {
+                try {
+                    conn.disconnect();
+                } catch (RuntimeException ignored) {}
+            }
+        }
+
+        boolean isAborted() {
+            return aborted;
+        }
+    }
+
+    static String normalizeSpeedMode(String raw) {
+        if (SPEED_FAST.equals(raw) || SPEED_ACCURATE.equals(raw)) {
+            return raw;
+        }
+        return SPEED_BALANCED;
+    }
 
     static final class TestResult {
         final boolean ok;
@@ -190,6 +244,7 @@ final class GeminiCorrector {
         try {
             HttpResult list = request("GET", BASE + "models?pageSize=200", key, null, 8_000);
             if (list.code == 200) {
+                lastPreconnectAtMs = System.currentTimeMillis();
                 JSONObject json = new JSONObject(list.body);
                 List<String> audioModels = pickAudioModels(json, 3);
                 String lite = pickModel(json);
@@ -207,20 +262,51 @@ final class GeminiCorrector {
         }
     }
 
+    /** Warms DNS + TLS session tickets in background so first dictation skips cold handshake. */
+    static void preconnect(String apiKey) {
+        String key = sanitizeKey(apiKey);
+        if (key.isEmpty() || !isAsciiPrintableKey(key)) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (now - lastPreconnectAtMs < PRECONNECT_COOLDOWN_MS) {
+            return;
+        }
+        try {
+            HttpResult res = request("GET", BASE + "models?pageSize=1", key, null, 3_500);
+            if (res.code == 200) {
+                lastPreconnectAtMs = System.currentTimeMillis();
+            }
+        } catch (IOException ignored) {}
+    }
+
     /**
      * Transcribes 16-bit mono PCM audio directly with Gemini multimodal audio input (compressed AAC
-     * ~3.5 KB/s with WAV fallback, peak-normalized speech, full Flash primary + Flash-Lite fallback).
+     * ~3.5 KB/s with WAV fallback, peak-normalized speech, Flash primary + Flash-Lite fallback).
      * Returns transcribed text, empty string if Gemini heard only silence, or null on API/network error.
      */
     static String transcribeAudio(String apiKey, String model, String context,
                                   short[] pcm, int sampleRate, boolean burmesePrimary, int timeoutMs) {
-        return transcribeAudio(apiKey, model, null, context, pcm, sampleRate, burmesePrimary, timeoutMs);
+        return transcribeAudioStreaming(apiKey, model, null, SPEED_BALANCED, context, pcm,
+            sampleRate, burmesePrimary, timeoutMs, null, null, null);
     }
 
     static String transcribeAudio(String apiKey, String model, String fallbackModel, String context,
                                   short[] pcm, int sampleRate, boolean burmesePrimary, int timeoutMs) {
+        return transcribeAudioStreaming(apiKey, model, fallbackModel, SPEED_BALANCED, context, pcm,
+            sampleRate, burmesePrimary, timeoutMs, null, null, null);
+    }
+
+    static String transcribeAudioStreaming(String apiKey, String model, String fallbackModel,
+                                           String speedMode, String context,
+                                           short[] pcm, int sampleRate, boolean burmesePrimary,
+                                           int timeoutMs, StreamHandle handle,
+                                           PartialListener partialListener, BooleanSupplier cancelled) {
         String key = sanitizeKey(apiKey);
         if (key.isEmpty() || !isAsciiPrintableKey(key) || model == null || pcm == null || pcm.length == 0) {
+            return null;
+        }
+        if (isAborted(handle, cancelled)) {
             return null;
         }
         long encodeStart = System.currentTimeMillis();
@@ -229,7 +315,7 @@ final class GeminiCorrector {
         String b64 = Base64.getEncoder().encodeToString(encoded.bytes);
         Log.i(TAG, "Gemini audio payload mime=" + encoded.mimeType + " bytes=" + encoded.bytes.length
             + " pcmSec=" + String.format(java.util.Locale.ROOT, "%.2f", pcm.length / (float) sampleRate)
-            + " encodeMs=" + encodeMs);
+            + " encodeMs=" + encodeMs + " speed=" + normalizeSpeedMode(speedMode));
 
         StringBuilder prompt = new StringBuilder();
         if (context != null && !context.trim().isEmpty()) {
@@ -258,9 +344,13 @@ final class GeminiCorrector {
             order.add(model);
         }
 
+        String mode = normalizeSpeedMode(speedMode);
         for (String targetModel : order) {
-            String result = transcribeWithSingleModel(key, targetModel, prompt.toString(),
-                encoded.mimeType, b64, timeoutMs);
+            if (isAborted(handle, cancelled)) {
+                return null;
+            }
+            String result = transcribeWithSingleModel(key, targetModel, mode, prompt.toString(),
+                encoded.mimeType, b64, timeoutMs, handle, partialListener, cancelled);
             if (result != null) {
                 return result;
             }
@@ -268,19 +358,63 @@ final class GeminiCorrector {
         return null;
     }
 
-    private static String transcribeWithSingleModel(String key, String model, String prompt,
-                                                    String mimeType, String audioBase64, int timeoutMs) {
+    private static boolean isAborted(StreamHandle handle, BooleanSupplier cancelled) {
+        return (handle != null && handle.isAborted()) || (cancelled != null && cancelled.getAsBoolean());
+    }
+
+    private static String transcribeWithSingleModel(String key, String model, String speedMode,
+                                                    String prompt, String mimeType, String audioBase64,
+                                                    int timeoutMs, StreamHandle handle,
+                                                    PartialListener partialListener,
+                                                    BooleanSupplier cancelled) {
         try {
             boolean withThinkingCfg = !thinkingConfigRejectedModels.contains(model)
-                && audioThinkingConfigFor(model) != null;
-            HttpResult res = request("POST", BASE + model + ":generateContent", key,
-                audioBody(model, prompt, mimeType, audioBase64, withThinkingCfg), timeoutMs);
-            if (res.code == 400 && withThinkingCfg && !isKeyOrLocationError(res)) {
+                && audioThinkingConfigFor(model, speedMode) != null;
+            String body = audioBody(model, speedMode, prompt, mimeType, audioBase64, withThinkingCfg);
+
+            if (partialListener != null) {
+                StreamOutcome streamed = streamAudioModel(
+                    key, model, body, timeoutMs, handle, partialListener, cancelled);
+                if (isAborted(handle, cancelled)) {
+                    return null;
+                }
+                if (streamed.status == StreamOutcome.OK) {
+                    return streamed.text;
+                }
+                if (streamed.status == StreamOutcome.RETRY_NO_THINKING && withThinkingCfg) {
+                    thinkingConfigRejectedModels.add(model);
+                    String noThinkBody = audioBody(model, speedMode, prompt, mimeType, audioBase64, false);
+                    StreamOutcome retryStreamed = streamAudioModel(
+                        key, model, noThinkBody, timeoutMs, handle, partialListener, cancelled);
+                    if (isAborted(handle, cancelled)) {
+                        return null;
+                    }
+                    if (retryStreamed.status == StreamOutcome.OK) {
+                        return retryStreamed.text;
+                    }
+                    if (retryStreamed.status == StreamOutcome.QUOTA_429) {
+                        return null;
+                    }
+                    body = noThinkBody;
+                    withThinkingCfg = false;
+                } else if (streamed.status == StreamOutcome.QUOTA_429 || streamed.status == StreamOutcome.ABORT) {
+                    return null;
+                }
+                if (isAborted(handle, cancelled)) {
+                    return null;
+                }
+            }
+
+            HttpResult res = postJson(BASE + model + ":generateContent", key, body, timeoutMs, handle);
+            if (isAborted(handle, cancelled)) {
+                return null;
+            }
+            if (res.code == 400 && withThinkingCfg && isThinkingConfigError(res)) {
                 Log.w(TAG, "Gemini audio HTTP 400 with thinkingConfig on " + model
                     + " (" + snippet(res.body) + "), retrying without thinkingConfig");
                 thinkingConfigRejectedModels.add(model);
-                res = request("POST", BASE + model + ":generateContent", key,
-                    audioBody(model, prompt, mimeType, audioBase64, false), timeoutMs);
+                res = postJson(BASE + model + ":generateContent", key,
+                    audioBody(model, speedMode, prompt, mimeType, audioBase64, false), timeoutMs, handle);
             }
             if (res.code == 429) {
                 quotaCooldownUntilMs.put(model, System.currentTimeMillis() + QUOTA_COOLDOWN_MS);
@@ -298,9 +432,209 @@ final class GeminiCorrector {
             }
             return cleaned;
         } catch (GeminiException | IOException | JSONException error) {
-            Log.w(TAG, "Gemini audio [" + model + "] failed: " + error.getMessage());
+            if (!isAborted(handle, cancelled)) {
+                Log.w(TAG, "Gemini audio [" + model + "] failed: " + error.getMessage());
+            }
             return null;
         }
+    }
+
+    private static final class StreamOutcome {
+        static final int OK = 0;
+        static final int FALLBACK_UNARY = 1;
+        static final int RETRY_NO_THINKING = 2;
+        static final int QUOTA_429 = 3;
+        static final int ABORT = 4;
+
+        final int status;
+        final String text;
+
+        StreamOutcome(int status, String text) {
+            this.status = status;
+            this.text = text;
+        }
+    }
+
+    private static StreamOutcome streamAudioModel(String key, String model, String jsonBody,
+                                                  int timeoutMs, StreamHandle handle,
+                                                  PartialListener partialListener,
+                                                  BooleanSupplier cancelled)
+            throws IOException {
+        HttpURLConnection conn = (HttpURLConnection) new URL(
+            BASE + model + ":streamGenerateContent?alt=sse").openConnection();
+        if (handle != null) {
+            handle.attach(conn);
+        }
+        try {
+            if (isAborted(handle, cancelled)) {
+                return new StreamOutcome(StreamOutcome.ABORT, null);
+            }
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(Math.min(Math.max(timeoutMs, 5_000), 6_000));
+            conn.setReadTimeout(timeoutMs);
+            conn.setRequestProperty("x-goog-api-key", key);
+            conn.setRequestProperty("Accept", "text/event-stream");
+            conn.setRequestProperty("Accept-Encoding", "identity"); // Prevent Android gzip buffering chunks!
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            byte[] bytes = jsonBody.getBytes(StandardCharsets.UTF_8);
+            conn.setFixedLengthStreamingMode(bytes.length);
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(bytes);
+            }
+            if (isAborted(handle, cancelled)) {
+                return new StreamOutcome(StreamOutcome.ABORT, null);
+            }
+            int code = conn.getResponseCode();
+            if (code != 200) {
+                InputStream err = conn.getErrorStream();
+                HttpResult res = new HttpResult(code, err != null ? readAll(err) : "");
+                if (code == 400 && isThinkingConfigError(res)) {
+                    Log.w(TAG, "Gemini SSE HTTP 400 thinkingConfig on " + model + ", retrying");
+                    return new StreamOutcome(StreamOutcome.RETRY_NO_THINKING, null);
+                }
+                if (code == 429) {
+                    quotaCooldownUntilMs.put(model, System.currentTimeMillis() + QUOTA_COOLDOWN_MS);
+                    Log.w(TAG, "Gemini SSE [" + model + "] HTTP 429 quota hit, cooling down 10m");
+                    return new StreamOutcome(StreamOutcome.QUOTA_429, null);
+                }
+                Log.w(TAG, "Gemini SSE [" + model + "] HTTP " + code + ": " + snippet(res.body));
+                return new StreamOutcome(StreamOutcome.FALLBACK_UNARY, null);
+            }
+
+            StringBuilder rawCumulative = new StringBuilder();
+            StringBuilder eventData = new StringBuilder();
+            int parsedEvents = 0;
+            String lastEmittedPartial = "";
+
+            try (BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8), 4096)) {
+                String line;
+                while (!isAborted(handle, cancelled) && (line = reader.readLine()) != null) {
+                    if (line.isEmpty()) {
+                        if (eventData.length() > 0) {
+                            String delta = parseStreamChunkDelta(eventData.toString());
+                            eventData.setLength(0);
+                            if (delta != null) {
+                                parsedEvents++;
+                                if (!delta.isEmpty()) {
+                                    rawCumulative.append(delta);
+                                    String safePartial = extractStreamPartial(rawCumulative.toString());
+                                    if (safePartial != null && !safePartial.isEmpty()
+                                            && !safePartial.equals(lastEmittedPartial)) {
+                                        lastEmittedPartial = safePartial;
+                                        partialListener.onPartial(safePartial);
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if (line.startsWith("data:")) {
+                        String payload = line.length() > 5 && line.charAt(5) == ' '
+                            ? line.substring(6) : line.substring(5);
+                        if ("[DONE]".equals(payload.trim())) {
+                            continue;
+                        }
+                        if (eventData.length() > 0) {
+                            eventData.append('\n');
+                        }
+                        eventData.append(payload);
+                    }
+                }
+            }
+            if (isAborted(handle, cancelled)) {
+                return new StreamOutcome(StreamOutcome.ABORT, null);
+            }
+            if (eventData.length() > 0) {
+                String delta = parseStreamChunkDelta(eventData.toString());
+                if (delta != null) {
+                    parsedEvents++;
+                    if (!delta.isEmpty()) {
+                        rawCumulative.append(delta);
+                    }
+                }
+            }
+            if (parsedEvents == 0) {
+                return new StreamOutcome(StreamOutcome.FALLBACK_UNARY, null);
+            }
+            String cleaned = cleanAudioTranscript(rawCumulative.toString());
+            if (isSilencePlaceholder(cleaned)) {
+                return new StreamOutcome(StreamOutcome.OK, "");
+            }
+            return new StreamOutcome(StreamOutcome.OK, cleaned);
+        } finally {
+            if (handle != null) {
+                handle.detach(conn);
+            }
+            try {
+                conn.disconnect();
+            } catch (RuntimeException ignored) {}
+        }
+    }
+
+    /** Parses one SSE JSON chunk cleanly without aborting on usage-only or empty candidate events. */
+    static String parseStreamChunkDelta(String jsonPayload) {
+        if (jsonPayload == null || jsonPayload.trim().isEmpty()) {
+            return null;
+        }
+        try {
+            JSONObject json = new JSONObject(jsonPayload);
+            JSONArray candidates = json.optJSONArray("candidates");
+            if (candidates == null || candidates.length() == 0) {
+                return "";
+            }
+            JSONObject content = candidates.getJSONObject(0).optJSONObject("content");
+            JSONArray parts = content != null ? content.optJSONArray("parts") : null;
+            if (parts == null) {
+                return "";
+            }
+            StringBuilder out = new StringBuilder();
+            for (int i = 0; i < parts.length(); i++) {
+                JSONObject part = parts.optJSONObject(i);
+                if (part != null && !part.optBoolean("thought", false)) {
+                    out.append(part.optString("text", ""));
+                }
+            }
+            return out.toString();
+        } catch (JSONException error) {
+            return null;
+        }
+    }
+
+    /**
+     * Cleans cumulative SSE partial text while suppressing partial prefixes of "Transcript:" or
+     * "[silence]" markers so users never see flickering labels while dictation streams in.
+     */
+    static String extractStreamPartial(String rawSoFar) {
+        if (rawSoFar == null) {
+            return null;
+        }
+        String s = rawSoFar.trim();
+        if (s.isEmpty()) {
+            return "";
+        }
+        if (s.startsWith("Transcript:")) {
+            s = s.substring("Transcript:".length()).trim();
+        } else if (s.startsWith("Transcription:")) {
+            s = s.substring("Transcription:".length()).trim();
+        } else if ("Transcript:".startsWith(s) || "Transcription:".startsWith(s)) {
+            return null;
+        }
+        if (s.startsWith("\"") || s.startsWith("“")) {
+            s = s.substring(1).trim();
+        }
+        if (s.endsWith("\"") || s.endsWith("”")) {
+            s = s.substring(0, s.length() - 1).trim();
+        }
+        String lower = s.toLowerCase(java.util.Locale.ROOT);
+        for (String marker : new String[]{
+                "[silence]", "(silence)", "[no speech]", "(no speech)", "[blank_audio]", "silence"}) {
+            if (marker.startsWith(lower) || lower.equals(marker)) {
+                return null;
+            }
+        }
+        return s.replaceAll("\\s*\\n+\\s*", " ").trim();
     }
 
     static byte[] encodeWav(short[] pcm, int sampleRate) {
@@ -351,13 +685,13 @@ final class GeminiCorrector {
             || lower.equals("[blank_audio]") || lower.equals("silence");
     }
 
-    private static String audioBody(String model, String prompt, String mimeType, String audioBase64,
-                                    boolean withThinkingCfg) throws JSONException {
+    private static String audioBody(String model, String speedMode, String prompt, String mimeType,
+                                    String audioBase64, boolean withThinkingCfg) throws JSONException {
         JSONObject generation = new JSONObject()
             .put("temperature", 0)
             .put("maxOutputTokens", 1024);
         if (withThinkingCfg) {
-            JSONObject tc = audioThinkingConfigFor(model);
+            JSONObject tc = audioThinkingConfigFor(model, speedMode);
             if (tc != null) {
                 generation.put("thinkingConfig", tc);
             }
@@ -465,13 +799,20 @@ final class GeminiCorrector {
     }
 
     /**
-     * Light reasoning budget for audio transcription so Gemini resolves Burmese tones (မနေ့က vs မနေက),
-     * homophones (ဂုဏ်ယူစရာ, သနပ်ခါး), and Myanmar-accented English proper nouns from sentence context.
+     * Configurable reasoning budget for audio transcription:
+     * - fast: zero/minimal thinking delay (~0.8-1.5s)
+     * - balanced (default): capped light reasoning (96 tokens on 2.5-flash; MINIMAL on 3+)
+     * - accurate: 256 tokens / LOW for deep tone-mark & homophone disambiguation
      */
     static JSONObject audioThinkingConfigFor(String model) throws JSONException {
+        return audioThinkingConfigFor(model, SPEED_BALANCED);
+    }
+
+    static JSONObject audioThinkingConfigFor(String model, String speedMode) throws JSONException {
         if (model == null) {
             return null;
         }
+        String mode = normalizeSpeedMode(speedMode);
         String lower = model.toLowerCase(java.util.Locale.ROOT);
         Matcher v = MODEL_VERSION.matcher(lower);
         if (!v.find()) {
@@ -479,11 +820,24 @@ final class GeminiCorrector {
         }
         int major = Integer.parseInt(v.group(1));
         int minor = v.group(2) != null ? Integer.parseInt(v.group(2)) : 0;
+        boolean isLite = lower.contains("flash-lite");
+        boolean isPro = lower.contains("-pro");
         if (major >= 3) {
-            return new JSONObject().put("thinkingLevel", lower.contains("flash-lite") ? "MINIMAL" : "LOW");
+            if (isPro) {
+                return new JSONObject().put("thinkingLevel", "LOW");
+            }
+            return new JSONObject().put("thinkingLevel", SPEED_ACCURATE.equals(mode) ? "LOW" : "MINIMAL");
         }
         if (major == 2 && minor >= 5) {
-            return new JSONObject().put("thinkingBudget", lower.contains("flash-lite") ? 0 : 256);
+            if (isPro) {
+                return new JSONObject().put("thinkingBudget", SPEED_ACCURATE.equals(mode) ? 256 : 128);
+            }
+            if (isLite) {
+                return new JSONObject().put("thinkingBudget", SPEED_ACCURATE.equals(mode) ? 64 : 0);
+            }
+            int budget = SPEED_FAST.equals(mode) ? 0
+                : (SPEED_ACCURATE.equals(mode) ? 256 : 96);
+            return new JSONObject().put("thinkingBudget", budget);
         }
         return null;
     }
@@ -529,11 +883,25 @@ final class GeminiCorrector {
 
     private static HttpResult request(String method, String url, String key, String json, int timeoutMs)
             throws IOException {
+        return request(method, url, key, json, Math.min(timeoutMs, 4_500), timeoutMs, null);
+    }
+
+    private static HttpResult postJson(String url, String key, String json, int timeoutMs, StreamHandle handle)
+            throws IOException {
+        return request("POST", url, key, json, Math.min(Math.max(timeoutMs, 5_000), 6_000), timeoutMs, handle);
+    }
+
+    private static HttpResult request(String method, String url, String key, String json,
+                                      int connectTimeoutMs, int readTimeoutMs, StreamHandle handle)
+            throws IOException {
         HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
+        if (handle != null) {
+            handle.attach(conn);
+        }
         try {
             conn.setRequestMethod(method);
-            conn.setConnectTimeout(Math.min(timeoutMs, 8_000));
-            conn.setReadTimeout(timeoutMs);
+            conn.setConnectTimeout(connectTimeoutMs);
+            conn.setReadTimeout(readTimeoutMs);
             conn.setRequestProperty("x-goog-api-key", key); // header, never in the URL/logs
             if (json != null) {
                 conn.setDoOutput(true);
@@ -548,8 +916,19 @@ final class GeminiCorrector {
             InputStream in = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
             return new HttpResult(code, in != null ? readAll(in) : "");
         } finally {
+            if (handle != null) {
+                handle.detach(conn);
+            }
             conn.disconnect();
         }
+    }
+
+    private static boolean isThinkingConfigError(HttpResult res) {
+        if (res == null || isKeyOrLocationError(res)) {
+            return false;
+        }
+        String lower = res.body != null ? res.body.toLowerCase(java.util.Locale.ROOT) : "";
+        return lower.contains("thinking");
     }
 
     private static String readAll(InputStream in) throws IOException {

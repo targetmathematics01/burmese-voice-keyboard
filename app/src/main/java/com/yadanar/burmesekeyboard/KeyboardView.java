@@ -51,6 +51,7 @@ final class KeyboardView extends LinearLayout {
 
     interface Actions {
         void type(String text);
+        void moveCursor(int steps);
         void delete();
         void enter();
         void toggleShift();
@@ -76,9 +77,15 @@ final class KeyboardView extends LinearLayout {
     };
     private static final String[] SYMBOLS = {
         "1 2 3 4 5 6 7 8 9 0",
-        "၁ ၂ ၃ ၄ ၅ ၆ ၇ ၈ ၉ ၀",
+        "[ ] { } \\ | = _ * $",
         "@ # % & - + ( ) / :",
-        "! ? ; ' \" , . ။"
+        "! ? ; ' \" , ."
+    };
+    private static final String[] SYMBOLS_ALT = {
+        "~ ` ^ < > ≤ ≥ ≠ ≈ ∞",
+        "× ÷ ± √ ∑ ∫ π θ α β",
+        "€ £ ¥ ฿ ₹ ° ′ ″ ∠ ·",
+        "« » — – … • ✓"
     };
     private static final String[] ENGLISH_DOT_ALTS = {"?", "!", ",", "'", "\"", ":"};
 
@@ -281,22 +288,34 @@ final class KeyboardView extends LinearLayout {
                 }
             }
         } else {
-            String[] rows = layout == Layout.ENGLISH ? ENGLISH : SYMBOLS;
+            String[] rows = layout == Layout.ENGLISH ? ENGLISH : (shift ? SYMBOLS_ALT : SYMBOLS);
             for (int i = 0; i < rows.length; i++) {
                 LinearLayout row = row(rowHeight);
                 boolean last = i == rows.length - 1;
-                if (last && layout != Layout.SYMBOLS) {
-                    controlKey(row, "⇧", getContext().getString(R.string.shift),
-                        shift ? Ui.ACTIVE : Ui.CONTROL, shift ? Ui.DARK : Ui.INK,
-                        1.5f, AudioManager.FX_KEYPRESS_STANDARD, actions::toggleShift);
+                if (last) {
+                    if (layout == Layout.SYMBOLS) {
+                        controlKey(row, shift ? "123" : "=\\<",
+                            getContext().getString(R.string.symbols_page),
+                            shift ? Ui.ACTIVE : Ui.CONTROL, shift ? Ui.DARK : Ui.INK,
+                            1.5f, AudioManager.FX_KEYPRESS_STANDARD, actions::toggleShift);
+                    } else {
+                        controlKey(row, "⇧", getContext().getString(R.string.shift),
+                            shift ? Ui.ACTIVE : Ui.CONTROL, shift ? Ui.DARK : Ui.INK,
+                            1.5f, AudioManager.FX_KEYPRESS_STANDARD, actions::toggleShift);
+                    }
                 }
                 for (String value : rows[i].split(" ")) {
-                    String text = layout == Layout.ENGLISH && shift ? value.toUpperCase(Locale.ROOT) : value;
-                    FrozenKeymap.KeySpec spec = new FrozenKeymap.KeySpec(text, text, null);
+                    FrozenKeymap.KeySpec spec;
+                    if (layout == Layout.ENGLISH) {
+                        String text = shift ? value.toUpperCase(Locale.ROOT) : value;
+                        spec = new FrozenKeymap.KeySpec(text, text, null);
+                    } else {
+                        spec = symbolSpecFor(value);
+                    }
                     charKey(row, spec, 1f);
                 }
                 if (last) {
-                    backspaceKey(row, layout == Layout.SYMBOLS ? 1.25f : 1.5f);
+                    backspaceKey(row, 1.5f);
                 }
             }
         }
@@ -335,10 +354,36 @@ final class KeyboardView extends LinearLayout {
             controlKey(bottom, switchLang, getContext().getString(R.string.language_switch),
                 Ui.CONTROL, Ui.INK, 1.1f, AudioManager.FX_KEYPRESS_STANDARD, actions::toggleLanguage);
             charKey(bottom, new FrozenKeymap.KeySpec("၊", "၊", null), 0.9f);
-            spaceKey(bottom, language == Layout.BURMESE ? "မြန်မာ" : "English", 4.65f);
+            String spaceLabel = language == Layout.BURMESE
+                ? (isZawcode ? "မြန်မာ · Zaw" : "မြန်မာ") : "English";
+            spaceKey(bottom, spaceLabel, 4.65f);
             charKey(bottom, new FrozenKeymap.KeySpec("။", "။", null), 0.9f);
             controlKey(bottom, "↵", enterLabel, Ui.ACTIVE, Ui.DARK, 1.3f,
                 AudioManager.FX_KEYPRESS_RETURN, actions::enter);
+        }
+    }
+
+    private static FrozenKeymap.KeySpec symbolSpecFor(String value) {
+        switch (value) {
+            case "1": return new FrozenKeymap.KeySpec(value, value, null, "¹", "½", "⅓", "¼");
+            case "2": return new FrozenKeymap.KeySpec(value, value, null, "²", "⅔");
+            case "3": return new FrozenKeymap.KeySpec(value, value, null, "³", "¾");
+            case "0": return new FrozenKeymap.KeySpec(value, value, null, "⁰", "°");
+            case "(": return new FrozenKeymap.KeySpec(value, value, null, "[", "{", "<");
+            case ")": return new FrozenKeymap.KeySpec(value, value, null, "]", "}", ">");
+            case "/": return new FrozenKeymap.KeySpec(value, value, null, "\\", "÷");
+            case "-": return new FrozenKeymap.KeySpec(value, value, null, "_", "–", "—");
+            case "+": return new FrozenKeymap.KeySpec(value, value, null, "±", "×");
+            case "=": return new FrozenKeymap.KeySpec(value, value, null, "≠", "≈", "≤", "≥");
+            case "*": return new FrozenKeymap.KeySpec(value, value, null, "×", "·", "•");
+            case "%": return new FrozenKeymap.KeySpec(value, value, null, "‰");
+            case "<": return new FrozenKeymap.KeySpec(value, value, null, "≤", "«", "‹");
+            case ">": return new FrozenKeymap.KeySpec(value, value, null, "≥", "»", "›");
+            case "'": return new FrozenKeymap.KeySpec(value, value, null, "’", "‘", "`");
+            case "\"": return new FrozenKeymap.KeySpec(value, value, null, "”", "“", "«", "»");
+            case "?": return new FrozenKeymap.KeySpec(value, value, null, "¿");
+            case "!": return new FrozenKeymap.KeySpec(value, value, null, "¡");
+            default: return new FrozenKeymap.KeySpec(value, value, null);
         }
     }
 
@@ -573,7 +618,92 @@ final class KeyboardView extends LinearLayout {
         TextView key = createControlKeyView(row, labelText,
             getContext().getString(R.string.space), Ui.SURFACE, Ui.MUTED, weight);
         key.setTextSize(12.5f);
-        bindAntiSnagTap(key, AudioManager.FX_KEYPRESS_SPACEBAR, () -> actions.type(" "));
+        bindSpacebar(key);
+    }
+
+    /**
+     * Supports standard single-tap space insertion on release while turning horizontal glides
+     * across the spacebar into left/right cursor steps without ever inserting accidental spaces.
+     */
+    private void bindSpacebar(View key) {
+        key.setOnClickListener(v -> actions.type(" "));
+        final int dragSlopPx = dp(12);
+        final int stepPx = dp(14);
+        final int slopY = dp(10);
+        final float[] downX = {0f};
+        final float[] downY = {0f};
+        final boolean[] cursorDrag = {false};
+        final int[] stepsSent = {0};
+        final boolean[] cancelled = {false};
+
+        key.setOnTouchListener((view, event) -> {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    if (activeTouchKey != null && activeTouchKey != view) {
+                        return true;
+                    }
+                    activeTouchKey = view;
+                    downX[0] = event.getRawX();
+                    downY[0] = event.getRawY();
+                    cursorDrag[0] = false;
+                    stepsSent[0] = 0;
+                    cancelled[0] = false;
+                    view.setPressed(true);
+                    if (view.getBackground() != null) {
+                        view.getBackground().setHotspot(event.getX(), event.getY());
+                    }
+                    return true;
+                case MotionEvent.ACTION_MOVE:
+                    if (activeTouchKey != view || cancelled[0]) {
+                        return true;
+                    }
+                    float dx = event.getRawX() - downX[0];
+                    float dy = event.getRawY() - downY[0];
+                    if (!cursorDrag[0]) {
+                        if (Math.abs(dx) >= dragSlopPx && Math.abs(dx) > Math.abs(dy)) {
+                            cursorDrag[0] = true;
+                            view.setPressed(false);
+                        } else if (event.getY() < -slopY || event.getY() > view.getHeight() + slopY
+                                || Math.abs(dy) > slopY) {
+                            cancelled[0] = true;
+                            view.setPressed(false);
+                            return true;
+                        }
+                    }
+                    if (cursorDrag[0]) {
+                        int targetSteps = (int) (dx / stepPx);
+                        int delta = targetSteps - stepsSent[0];
+                        if (delta != 0) {
+                            stepsSent[0] = targetSteps;
+                            actions.moveCursor(delta);
+                            triggerKeyHaptic(view, true);
+                        }
+                    }
+                    return true;
+                case MotionEvent.ACTION_UP:
+                    if (activeTouchKey == view) {
+                        activeTouchKey = null;
+                    }
+                    boolean fireTap = !cursorDrag[0] && !cancelled[0] && view.isPressed();
+                    cursorDrag[0] = false;
+                    view.setPressed(false);
+                    if (fireTap) {
+                        playKeyFeedback(view, AudioManager.FX_KEYPRESS_SPACEBAR, false);
+                        actions.type(" ");
+                    }
+                    return true;
+                case MotionEvent.ACTION_CANCEL:
+                    if (activeTouchKey == view) {
+                        activeTouchKey = null;
+                    }
+                    cancelled[0] = true;
+                    cursorDrag[0] = false;
+                    view.setPressed(false);
+                    return true;
+                default:
+                    return true;
+            }
+        });
     }
 
     private void bindAntiSnagTap(View key, int soundEffect, Runnable press) {
@@ -907,7 +1037,7 @@ final class KeyboardView extends LinearLayout {
         });
     }
 
-    private void playKeyFeedback(View view, int soundEffect, boolean lightRepeat) {
+    private void triggerKeyHaptic(View view, boolean lightRepeat) {
         boolean vibrated = false;
         if (vibrator != null && vibrator.hasVibrator()) {
             try {
@@ -927,6 +1057,10 @@ final class KeyboardView extends LinearLayout {
             view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP,
                 HapticFeedbackConstants.FLAG_IGNORE_VIEW_SETTING);
         }
+    }
+
+    private void playKeyFeedback(View view, int soundEffect, boolean lightRepeat) {
+        triggerKeyHaptic(view, lightRepeat);
 
         if (audioManager != null) {
             try {

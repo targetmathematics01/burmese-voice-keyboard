@@ -9,6 +9,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.text.InputType;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
@@ -52,6 +53,9 @@ public final class BurmeseKeyboardService extends InputMethodService
     private long ignoreSelectionUntil;
     private boolean sessionCommittedSegment;
     private boolean voiceComposing;
+    private String composingPrebaseGuard = "";
+    private boolean composingPrebaseActive;
+    private long composingSetAtMs;
 
     @Override
     public void onCreate() {
@@ -93,6 +97,9 @@ public final class BurmeseKeyboardService extends InputMethodService
     public void onStartInput(EditorInfo info, boolean restarting) {
         super.onStartInput(info, restarting);
         cancelVoice();
+        composingPrebaseGuard = "";
+        composingPrebaseActive = false;
+        composingSetAtMs = 0L;
         password = isPassword(info);
         language = password ? KeyboardView.Layout.ENGLISH : normalLanguage;
         symbols = !password && info != null
@@ -121,6 +128,7 @@ public final class BurmeseKeyboardService extends InputMethodService
     @Override
     public void onFinishInputView(boolean finishingInput) {
         inputVisible = false;
+        clearPrebaseComposing(getCurrentInputConnection());
         cancelVoice();
         super.onFinishInputView(finishingInput);
     }
@@ -128,6 +136,9 @@ public final class BurmeseKeyboardService extends InputMethodService
     @Override
     public void onFinishInput() {
         inputVisible = false;
+        composingPrebaseGuard = "";
+        composingPrebaseActive = false;
+        composingSetAtMs = 0L;
         cancelVoice();
         super.onFinishInput();
     }
@@ -135,6 +146,7 @@ public final class BurmeseKeyboardService extends InputMethodService
     @Override
     public void onWindowHidden() {
         inputVisible = false;
+        clearPrebaseComposing(getCurrentInputConnection());
         cancelVoice();
         super.onWindowHidden();
     }
@@ -150,6 +162,14 @@ public final class BurmeseKeyboardService extends InputMethodService
     public void onUpdateSelection(int oldStart, int oldEnd, int newStart, int newEnd,
                                   int candidatesStart, int candidatesEnd) {
         super.onUpdateSelection(oldStart, oldEnd, newStart, newEnd, candidatesStart, candidatesEnd);
+        if (!composingPrebaseGuard.isEmpty()) {
+            boolean insideOwnComposing = candidatesStart >= 0 && candidatesEnd > candidatesStart
+                && newStart == newEnd && newStart == candidatesEnd;
+            if (newStart != newEnd
+                    || (!insideOwnComposing && SystemClock.uptimeMillis() > ignoreSelectionUntil)) {
+                clearPrebaseComposing(getCurrentInputConnection(), false);
+            }
+        }
         if (session != null && oldStart >= 0
                 && SystemClock.uptimeMillis() > ignoreSelectionUntil
                 && !(voiceComposing && candidatesStart >= 0 && candidatesEnd >= candidatesStart)
@@ -188,18 +208,43 @@ public final class BurmeseKeyboardService extends InputMethodService
         boolean composeBurmese = language == KeyboardView.Layout.BURMESE && !symbols
             && !" ".equals(text) && !"၊".equals(text) && !"။".equals(text);
         if (composeBurmese) {
+            long now = SystemClock.uptimeMillis();
             CharSequence rawBefore = editor.getTextBeforeCursor(24, 0);
-            BurmeseComposer.Edit edit = BurmeseComposer.applyTap(
-                burmeseMode, rawBefore != null ? rawBefore.toString() : "", text);
-            if (edit.deleteChars > 0) {
-                editor.beginBatchEdit();
-                editor.deleteSurroundingText(edit.deleteChars, 0);
-                editor.commitText(edit.commitText, 1);
-                editor.endBatchEdit();
-            } else {
-                editor.commitText(edit.commitText, 1);
+            String rawStr = rawBefore != null ? rawBefore.toString() : "";
+            String prevGuard = composingPrebaseGuard;
+            String prevDisplay = BurmeseComposer.toDisplayGuard(prevGuard);
+            boolean withinComposeGrace = composingSetAtMs > 0L && (now - composingSetAtMs) <= 250L;
+            boolean hasActiveComposing = !prevGuard.isEmpty() && composingPrebaseActive
+                && (rawStr.endsWith(prevDisplay) || withinComposeGrace);
+            boolean keepUnshownPending = !prevGuard.isEmpty() && !composingPrebaseActive;
+            if (!prevGuard.isEmpty() && !hasActiveComposing && !keepUnshownPending) {
+                composingPrebaseGuard = "";
+                composingPrebaseActive = false;
+                composingSetAtMs = 0L;
+                prevGuard = "";
             }
+
+            String committedContext = (hasActiveComposing && rawStr.endsWith(prevDisplay))
+                ? rawStr.substring(0, rawStr.length() - prevDisplay.length())
+                : rawStr;
+            String committedTail = BurmeseComposer.extractEditableTail(committedContext);
+            String effectiveTail = committedTail + prevGuard;
+            String updated = BurmeseComposer.compose(burmeseMode, effectiveTail, text);
+
+            int newGuardLen = BurmeseComposer.trailingGuardLength(updated);
+            String updatedCommitted = updated.substring(0, updated.length() - newGuardLen);
+            String newGuard = updated.substring(updated.length() - newGuardLen);
+
+            int common = BurmeseComposer.commonPrefixLength(committedTail, updatedCommitted);
+            int deleteCommitted = committedTail.length() - common;
+            String commitDelta = updatedCommitted.substring(common);
+
+            applyBurmeseCompositionEdit(
+                editor, hasActiveComposing, deleteCommitted, commitDelta, newGuard);
         } else {
+            if (!composingPrebaseGuard.isEmpty()) {
+                clearPrebaseComposing(editor, true);
+            }
             CharSequence rawBefore = editor.getTextBeforeCursor(6, 0);
             int dangling = BurmeseComposer.trailingDanglingGuardLength(
                 rawBefore != null ? rawBefore.toString() : "");
@@ -214,6 +259,119 @@ public final class BurmeseKeyboardService extends InputMethodService
         }
         clearOneShotShift(text);
         refreshSuggestions();
+    }
+
+    @Override
+    public void moveCursor(int steps) {
+        if (steps == 0 || emojiSearchMode) {
+            return;
+        }
+        InputConnection editor = getCurrentInputConnection();
+        if (editor == null) {
+            return;
+        }
+        if (session != null || voiceComposing || voiceState != KeyboardView.Voice.IDLE) {
+            cancelVoice();
+        }
+        if (!composingPrebaseGuard.isEmpty()) {
+            boolean hadComposing = composingPrebaseActive;
+            composingPrebaseGuard = "";
+            composingPrebaseActive = false;
+            composingSetAtMs = 0L;
+            if (hadComposing) {
+                ignoreSelectionUntil = SystemClock.uptimeMillis() + 250;
+                editor.beginBatchEdit();
+                editor.setComposingText("", 1);
+                editor.finishComposingText();
+                editor.endBatchEdit();
+            }
+        }
+        int count = Math.min(32, Math.abs(steps));
+        int keyCode = steps > 0 ? KeyEvent.KEYCODE_DPAD_RIGHT : KeyEvent.KEYCODE_DPAD_LEFT;
+        ignoreSelectionUntil = SystemClock.uptimeMillis() + 250;
+        for (int i = 0; i < count; i++) {
+            sendDownUpKeyEvents(keyCode);
+        }
+        refreshSuggestions();
+    }
+
+    private void applyBurmeseCompositionEdit(InputConnection editor, boolean hadActiveComposing,
+                                             int deleteCommitted, String commitDelta,
+                                             String newGuard) {
+        String displayNewGuard = BurmeseComposer.toDisplayGuard(newGuard);
+        if (newGuard.isEmpty()) {
+            composingPrebaseGuard = "";
+            composingPrebaseActive = false;
+            composingSetAtMs = 0L;
+            if (deleteCommitted == 0) {
+                if (hadActiveComposing || !commitDelta.isEmpty()) {
+                    editor.commitText(commitDelta, 1);
+                }
+            } else {
+                editor.beginBatchEdit();
+                if (hadActiveComposing) {
+                    editor.setComposingText("", 1);
+                    editor.finishComposingText();
+                }
+                editor.deleteSurroundingText(deleteCommitted, 0);
+                if (!commitDelta.isEmpty()) {
+                    editor.commitText(commitDelta, 1);
+                }
+                editor.endBatchEdit();
+            }
+            return;
+        }
+
+        if (hadActiveComposing && deleteCommitted == 0 && commitDelta.isEmpty()) {
+            composingPrebaseGuard = newGuard;
+            composingPrebaseActive = editor.setComposingText(displayNewGuard, 1);
+            composingSetAtMs = composingPrebaseActive ? SystemClock.uptimeMillis() : 0L;
+            return;
+        }
+
+        editor.beginBatchEdit();
+        if (hadActiveComposing) {
+            editor.setComposingText("", 1);
+            editor.finishComposingText();
+        }
+        if (deleteCommitted > 0) {
+            editor.deleteSurroundingText(deleteCommitted, 0);
+        }
+        if (!commitDelta.isEmpty()) {
+            editor.commitText(commitDelta, 1);
+        }
+        boolean accepted = editor.setComposingText(displayNewGuard, 1);
+        composingPrebaseGuard = newGuard;
+        composingPrebaseActive = accepted;
+        composingSetAtMs = accepted ? SystemClock.uptimeMillis() : 0L;
+        editor.endBatchEdit();
+    }
+
+    private void clearPrebaseComposing(InputConnection editor) {
+        clearPrebaseComposing(editor, true);
+    }
+
+    private void clearPrebaseComposing(InputConnection editor, boolean allowRecentClear) {
+        if (composingPrebaseGuard.isEmpty()) {
+            return;
+        }
+        String displayGuard = BurmeseComposer.toDisplayGuard(composingPrebaseGuard);
+        boolean wasActive = composingPrebaseActive;
+        boolean recent = composingSetAtMs > 0L && (SystemClock.uptimeMillis() - composingSetAtMs) <= 250L;
+        composingPrebaseGuard = "";
+        composingPrebaseActive = false;
+        composingSetAtMs = 0L;
+        if (editor != null && wasActive) {
+            ignoreSelectionUntil = SystemClock.uptimeMillis() + 250;
+            CharSequence before = editor.getTextBeforeCursor(displayGuard.length() + 2, 0);
+            if ((before != null && before.toString().endsWith(displayGuard))
+                    || (allowRecentClear && recent)) {
+                editor.setComposingText("", 1);
+                editor.finishComposingText();
+            } else {
+                editor.finishComposingText();
+            }
+        }
     }
 
     private void clearOneShotShift(String text) {
@@ -244,6 +402,11 @@ public final class BurmeseKeyboardService extends InputMethodService
             return;
         }
         ignoreSelectionUntil = SystemClock.uptimeMillis() + 250;
+        if (!composingPrebaseGuard.isEmpty()) {
+            clearPrebaseComposing(editor);
+            refreshSuggestions();
+            return;
+        }
         CharSequence selected = editor.getSelectedText(0);
         if (selected != null && selected.length() != 0) {
             editor.commitText("", 1);
@@ -262,6 +425,7 @@ public final class BurmeseKeyboardService extends InputMethodService
     @Override
     public void enter() {
         cancelVoice();
+        clearPrebaseComposing(getCurrentInputConnection());
         if (emojiSearchMode) {
             EmojiCatalog cat = emojiCatalog;
             if (cat != null) {
@@ -287,6 +451,7 @@ public final class BurmeseKeyboardService extends InputMethodService
 
     @Override
     public void toggleLanguage() {
+        clearPrebaseComposing(getCurrentInputConnection());
         language = language == KeyboardView.Layout.BURMESE
             ? KeyboardView.Layout.ENGLISH : KeyboardView.Layout.BURMESE;
         if (!password) {
@@ -302,6 +467,7 @@ public final class BurmeseKeyboardService extends InputMethodService
 
     @Override
     public void toggleBurmeseMode() {
+        clearPrebaseComposing(getCurrentInputConnection());
         burmeseMode = burmeseMode == BurmeseComposer.Mode.UNICODE
             ? BurmeseComposer.Mode.ZAWCODE : BurmeseComposer.Mode.UNICODE;
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
@@ -322,6 +488,7 @@ public final class BurmeseKeyboardService extends InputMethodService
 
     @Override
     public void toggleSymbols() {
+        clearPrebaseComposing(getCurrentInputConnection());
         symbols = !symbols;
         shift = false;
         emojiMode = false;
@@ -332,6 +499,7 @@ public final class BurmeseKeyboardService extends InputMethodService
     @Override
     public void toggleEmoji() {
         cancelVoice();
+        clearPrebaseComposing(getCurrentInputConnection());
         if (emojiSearchMode) {
             stopEmojiSearch();
             return;
@@ -373,6 +541,7 @@ public final class BurmeseKeyboardService extends InputMethodService
     @Override
     public void pickEmoji(String glyph) {
         cancelVoice();
+        clearPrebaseComposing(getCurrentInputConnection());
         EmojiCatalog cat = emojiCatalog;
         if (cat != null) {
             cat.recordUsed(glyph);
@@ -392,6 +561,7 @@ public final class BurmeseKeyboardService extends InputMethodService
     @Override
     public void pickSuggestion(KeyboardView.Suggestion item) {
         cancelVoice();
+        clearPrebaseComposing(getCurrentInputConnection());
         InputConnection editor = getCurrentInputConnection();
         if (editor == null) {
             return;
@@ -412,6 +582,7 @@ public final class BurmeseKeyboardService extends InputMethodService
 
     @Override
     public void microphone() {
+        clearPrebaseComposing(getCurrentInputConnection());
         if (password) {
             showMessage(R.string.voice_password);
             return;
@@ -462,7 +633,8 @@ public final class BurmeseKeyboardService extends InputMethodService
             @Override
             public void onPartialText(String text) {
                 InputConnection editor = getCurrentInputConnection();
-                if (session == null || !inputVisible || editor == null || password
+                if (session == null || voiceState == KeyboardView.Voice.IDLE
+                        || !inputVisible || editor == null || password
                         || text == null || text.isEmpty()) {
                     return;
                 }
@@ -646,7 +818,8 @@ public final class BurmeseKeyboardService extends InputMethodService
             keyboard.showEmojiSearch(q, hits);
             return;
         }
-        if (password || emojiMode || voiceState != KeyboardView.Voice.IDLE) {
+        if (password || emojiMode || voiceState != KeyboardView.Voice.IDLE
+                || !composingPrebaseGuard.isEmpty()) {
             keyboard.setSuggestions(Collections.emptyList());
             return;
         }

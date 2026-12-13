@@ -34,6 +34,16 @@
             </intent-filter>
             <meta-data android:name="android.view.im" android:resource="@xml/input_method" />
         </service>
+        <service android:name=".BurmeseSpellCheckerService"
+            android:exported="true"
+            android:label="@string/spellchecker_name"
+            android:permission="android.permission.BIND_TEXT_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.textservice.SpellCheckerService" />
+            </intent-filter>
+            <meta-data android:name="android.view.textservice.scs"
+                android:resource="@xml/spellchecker" />
+        </service>
         <provider
             android:name=".UpdateApkProvider"
             android:authorities="com.yadanar.burmesekeyboard.updateprovider"
