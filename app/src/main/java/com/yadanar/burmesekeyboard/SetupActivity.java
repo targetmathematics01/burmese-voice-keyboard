@@ -3,23 +3,36 @@ package com.yadanar.burmesekeyboard;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.Dialog;
 import android.content.ActivityNotFoundException;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.graphics.Color;
+import android.graphics.Rect;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
 import android.text.InputType;
+import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
+import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
+import android.view.Window;
 import android.view.WindowInsets;
+import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.view.textservice.SpellCheckerInfo;
 import android.view.textservice.TextServicesManager;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 
 import java.io.ByteArrayOutputStream;
@@ -46,6 +59,7 @@ public final class SetupActivity extends Activity {
     private volatile AppUpdater.ReleaseInfo latestUpdateInfo;
     private File pendingInstallApk;
     private final AtomicBoolean updateCancel = new AtomicBoolean(false);
+    private Dialog activeAiDialog;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -237,6 +251,10 @@ public final class SetupActivity extends Activity {
     protected void onDestroy() {
         rajCancel.set(true);
         updateCancel.set(true);
+        if (activeAiDialog != null && activeAiDialog.isShowing()) {
+            activeAiDialog.dismiss();
+        }
+        activeAiDialog = null;
         super.onDestroy();
     }
 
@@ -483,25 +501,91 @@ public final class SetupActivity extends Activity {
     }
 
     private void onAiChipClicked() {
+        if (activeAiDialog != null && activeAiDialog.isShowing()) {
+            activeAiDialog.dismiss();
+        }
         android.content.SharedPreferences prefs =
             getSharedPreferences(GeminiCorrector.PREFS, MODE_PRIVATE);
         boolean hasKey = !prefs.getString(GeminiCorrector.PREF_KEY, "").isEmpty();
+
+        Dialog dialog = new Dialog(this, R.style.AiDialogTheme);
+        dialog.setCancelable(true);
+        dialog.setCanceledOnTouchOutside(true);
+        activeAiDialog = dialog;
+
+        Window window = dialog.getWindow();
+        if (window != null) {
+            window.requestFeature(Window.FEATURE_NO_TITLE);
+            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            window.setDimAmount(0.65f);
+            window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+            window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                | WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN);
+            if (Build.VERSION.SDK_INT >= 29) {
+                window.setStatusBarContrastEnforced(false);
+                window.setNavigationBarContrastEnforced(false);
+            }
+        }
+
+        FrameLayout scrim = new FrameLayout(this);
+        scrim.setBackgroundColor(Color.TRANSPARENT);
+        scrim.setSoundEffectsEnabled(false);
+        scrim.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        scrim.setOnClickListener(v -> dialog.dismiss());
+
+        DialogCard card = new DialogCard(this, dp(460));
+        card.setBackground(Ui.shape(this, Ui.SURFACE, 14, Ui.EDGE));
+        card.setClipToOutline(true);
+        card.setElevation(dp(12));
+        card.setClickable(true);
+        card.setSoundEffectsEnabled(false);
+        card.setFocusableInTouchMode(true);
+
+        ScrollView scrollView = new ScrollView(this);
+        scrollView.setVerticalScrollBarEnabled(true);
+        scrollView.setScrollbarFadingEnabled(false);
+        scrollView.setScrollBarStyle(View.SCROLLBARS_INSIDE_OVERLAY);
+        scrollView.setScrollIndicators(View.SCROLL_INDICATOR_TOP | View.SCROLL_INDICATOR_BOTTOM);
+        scrollView.setFillViewport(false);
+
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setPadding(dp(20), dp(18), dp(20), dp(16));
+
+        TextView dialogTitle = Ui.label(this, getString(R.string.ai_title), 18, Ui.INK, true);
+        dialogTitle.setPadding(0, 0, 0, dp(10));
+        body.addView(dialogTitle, new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        TextView dialogMessage = Ui.label(this, getString(R.string.ai_body), 14, Ui.MUTED, false);
+        dialogMessage.setLineSpacing(0f, 1.18f);
+        dialogMessage.setPadding(0, 0, 0, dp(14));
+        body.addView(dialogMessage, new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
         EditText input = new EditText(this);
         input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         input.setHint(hasKey ? R.string.ai_key_saved_hint : R.string.ai_key_hint);
         input.setSingleLine(true);
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(20), dp(4), dp(20), 0);
-        box.addView(input, new LinearLayout.LayoutParams(
+        input.setImeOptions(EditorInfo.IME_ACTION_DONE
+            | EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_FLAG_NO_FULLSCREEN);
+        input.setTextSize(14);
+        input.setTextColor(Ui.INK);
+        input.setHintTextColor(Ui.MUTED);
+        input.setMinimumHeight(dp(46));
+        input.setPadding(dp(12), dp(10), dp(12), dp(10));
+        input.setBackground(Ui.shape(this, Ui.PAPER, 8, Ui.EDGE));
+        body.addView(input, new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         LinearLayout speedRow = new LinearLayout(this);
         speedRow.setOrientation(LinearLayout.HORIZONTAL);
+        speedRow.setBaselineAligned(false);
         LinearLayout.LayoutParams speedRowParams = new LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(32));
-        speedRowParams.topMargin = dp(10);
-        box.addView(speedRow, speedRowParams);
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        speedRowParams.topMargin = dp(12);
+        body.addView(speedRow, speedRowParams);
 
         String[] modes = {
             GeminiCorrector.SPEED_FAST,
@@ -527,6 +611,10 @@ public final class SetupActivity extends Activity {
         for (int i = 0; i < modes.length; i++) {
             final String chosenMode = modes[i];
             TextView pill = Ui.label(this, getString(labels[i]), 11, Ui.INK, true);
+            pill.setMinimumHeight(dp(40));
+            pill.setMaxLines(2);
+            pill.setEllipsize(TextUtils.TruncateAt.END);
+            pill.setPadding(dp(6), dp(8), dp(6), dp(8));
             Ui.action(pill, Ui.CONTROL, 7, 0, () -> {
                 prefs.edit().putString(GeminiCorrector.PREF_SPEED_MODE, chosenMode).apply();
                 refreshSpeedPills.run();
@@ -540,18 +628,43 @@ public final class SetupActivity extends Activity {
             pills[i] = pill;
         }
         refreshSpeedPills.run();
-        AlertDialog.Builder dialog = new AlertDialog.Builder(this)
-            .setTitle(R.string.ai_title)
-            .setMessage(R.string.ai_body)
-            .setView(box)
-            .setPositiveButton(R.string.ai_save_test, (d, w) -> {
-                String typed = input.getText().toString().trim();
-                String key = typed.isEmpty() ? prefs.getString(GeminiCorrector.PREF_KEY, "") : typed;
-                testAndSaveKey(key);
-            })
-            .setNegativeButton(android.R.string.cancel, null);
+
+        scrollView.addView(body, new ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        Runnable submitSave = () -> {
+            String typed = input.getText().toString().trim();
+            String key = typed.isEmpty() ? prefs.getString(GeminiCorrector.PREF_KEY, "") : typed;
+            dialog.dismiss();
+            testAndSaveKey(key);
+        };
+        input.setOnEditorActionListener((v, actionId, event) -> {
+            if (actionId == EditorInfo.IME_ACTION_DONE) {
+                submitSave.run();
+                return true;
+            }
+            return false;
+        });
+
+        LinearLayout footer = new LinearLayout(this);
+        footer.setOrientation(LinearLayout.VERTICAL);
+        View divider = new View(this);
+        divider.setBackgroundColor(Ui.EDGE);
+        footer.addView(divider, new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(1)));
+
+        LinearLayout buttonRow = new LinearLayout(this);
+        buttonRow.setOrientation(LinearLayout.HORIZONTAL);
+        buttonRow.setBaselineAligned(false);
+        buttonRow.setPadding(dp(12), dp(10), dp(12), dp(10));
+        footer.addView(buttonRow, new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
         if (hasKey) {
-            dialog.setNeutralButton(R.string.ai_remove, (d, w) -> {
+            LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.MATCH_PARENT, 1f);
+            rp.rightMargin = dp(8);
+            buttonRow.addView(dialogButton(getString(R.string.ai_remove), Ui.CONTROL, Ui.MUTED, () -> {
                 prefs.edit()
                     .remove(GeminiCorrector.PREF_KEY)
                     .remove(GeminiCorrector.PREF_MODEL)
@@ -559,9 +672,110 @@ public final class SetupActivity extends Activity {
                     .remove(GeminiCorrector.PREF_AUDIO_UPGRADED)
                     .apply();
                 refreshAiChip();
-            });
+                dialog.dismiss();
+            }), rp);
         }
+
+        LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(
+            0, LinearLayout.LayoutParams.MATCH_PARENT, 1f);
+        cp.rightMargin = dp(8);
+        buttonRow.addView(dialogButton(getString(android.R.string.cancel), Ui.CONTROL, Ui.INK, dialog::dismiss), cp);
+
+        buttonRow.addView(dialogButton(getString(R.string.ai_save_test), Ui.ACTIVE, Ui.DARK, submitSave),
+            new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.25f));
+
+        card.addView(scrollView);
+        card.addView(footer);
+        card.requestFocus();
+
+        FrameLayout.LayoutParams cardParams = new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.CENTER);
+        cardParams.setMargins(dp(16), dp(16), dp(16), dp(16));
+        scrim.addView(card, cardParams);
+
+        dialog.setContentView(scrim, new ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        final ViewTreeObserver.OnGlobalLayoutListener globalListener =
+            window != null ? installDialogInsets(window, scrim) : null;
+
+        dialog.setOnShowListener(d -> {
+            input.clearFocus();
+            card.requestFocus();
+            InputMethodManager imm = getSystemService(InputMethodManager.class);
+            if (imm != null) {
+                imm.hideSoftInputFromWindow(card.getWindowToken(), 0);
+            }
+        });
+        dialog.setOnDismissListener(d -> {
+            if (activeAiDialog == dialog) {
+                activeAiDialog = null;
+            }
+            if (globalListener != null && window != null) {
+                View decor = window.getDecorView();
+                if (decor.getViewTreeObserver().isAlive()) {
+                    decor.getViewTreeObserver().removeOnGlobalLayoutListener(globalListener);
+                }
+            }
+        });
         dialog.show();
+    }
+
+    private TextView dialogButton(String text, int fill, int textColor, Runnable action) {
+        TextView btn = Ui.label(this, text, 12, textColor, true);
+        btn.setMinimumHeight(dp(44));
+        btn.setMaxLines(2);
+        btn.setEllipsize(TextUtils.TruncateAt.END);
+        btn.setPadding(dp(6), dp(8), dp(6), dp(8));
+        Ui.action(btn, fill, 8, 0, action);
+        return btn;
+    }
+
+    private ViewTreeObserver.OnGlobalLayoutListener installDialogInsets(Window window, View scrim) {
+        if (Build.VERSION.SDK_INT >= 30) {
+            window.setDecorFitsSystemWindows(false);
+            scrim.setOnApplyWindowInsetsListener((view, insets) -> {
+                android.graphics.Insets safe = insets.getInsets(
+                    WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout()
+                    | WindowInsets.Type.ime());
+                view.setPadding(safe.left, safe.top, safe.right, safe.bottom);
+                return WindowInsets.CONSUMED;
+            });
+            return null;
+        }
+        View decor = window.getDecorView();
+        final int[] sysInsets = new int[4];
+        final int[] appliedPad = {-1, -1, -1, -1};
+        Runnable applyPad = () -> {
+            Rect visible = new Rect();
+            decor.getWindowVisibleDisplayFrame(visible);
+            int[] loc = new int[2];
+            decor.getLocationOnScreen(loc);
+            int covered = decor.getHeight() > 0
+                ? Math.max(0, loc[1] + decor.getHeight() - visible.bottom) : 0;
+            int bottom = Math.max(sysInsets[3], covered);
+            if (sysInsets[0] != appliedPad[0] || sysInsets[1] != appliedPad[1]
+                    || sysInsets[2] != appliedPad[2] || bottom != appliedPad[3]) {
+                appliedPad[0] = sysInsets[0];
+                appliedPad[1] = sysInsets[1];
+                appliedPad[2] = sysInsets[2];
+                appliedPad[3] = bottom;
+                scrim.setPadding(sysInsets[0], sysInsets[1], sysInsets[2], bottom);
+            }
+        };
+        scrim.setOnApplyWindowInsetsListener((view, insets) -> {
+            sysInsets[0] = insets.getSystemWindowInsetLeft();
+            sysInsets[1] = insets.getSystemWindowInsetTop();
+            sysInsets[2] = insets.getSystemWindowInsetRight();
+            sysInsets[3] = insets.getSystemWindowInsetBottom();
+            applyPad.run();
+            return insets.consumeSystemWindowInsets();
+        });
+        ViewTreeObserver.OnGlobalLayoutListener listener = applyPad::run;
+        decor.getViewTreeObserver().addOnGlobalLayoutListener(listener);
+        return listener;
     }
 
     private void testAndSaveKey(String rawKey) {
@@ -682,5 +896,72 @@ public final class SetupActivity extends Activity {
 
     private int dp(int value) {
         return Ui.dp(this, value);
+    }
+
+    /** Two-child modal container: pins the footer row first and constrains the scrollable body above it. */
+    private static final class DialogCard extends ViewGroup {
+        private final int maxWidthPx;
+
+        DialogCard(Context context, int maxWidthPx) {
+            super(context);
+            this.maxWidthPx = maxWidthPx;
+        }
+
+        @Override
+        protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+            int maxW = MeasureSpec.getSize(widthMeasureSpec);
+            int widthMode = MeasureSpec.getMode(widthMeasureSpec);
+            int cardW = maxWidthPx > 0 ? Math.min(maxW, maxWidthPx) : maxW;
+            if (widthMode == MeasureSpec.EXACTLY && maxW < cardW) {
+                cardW = maxW;
+            }
+            int availH = MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.UNSPECIFIED
+                ? Integer.MAX_VALUE : MeasureSpec.getSize(heightMeasureSpec);
+
+            int padW = getPaddingLeft() + getPaddingRight();
+            int padH = getPaddingTop() + getPaddingBottom();
+            int innerW = Math.max(0, cardW - padW);
+            int innerAvailH = availH == Integer.MAX_VALUE
+                ? Integer.MAX_VALUE : Math.max(0, availH - padH);
+            int childWSpec = MeasureSpec.makeMeasureSpec(innerW, MeasureSpec.EXACTLY);
+
+            int footerH = 0;
+            if (getChildCount() > 1) {
+                View footer = getChildAt(1);
+                int footerHSpec = innerAvailH == Integer.MAX_VALUE
+                    ? MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+                    : MeasureSpec.makeMeasureSpec(innerAvailH, MeasureSpec.AT_MOST);
+                footer.measure(childWSpec, footerHSpec);
+                footerH = footer.getMeasuredHeight();
+            }
+
+            int bodyH = 0;
+            if (getChildCount() > 0) {
+                View body = getChildAt(0);
+                int remH = innerAvailH == Integer.MAX_VALUE
+                    ? 0 : Math.max(0, innerAvailH - footerH);
+                int bodyHSpec = innerAvailH == Integer.MAX_VALUE
+                    ? MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+                    : MeasureSpec.makeMeasureSpec(remH, MeasureSpec.AT_MOST);
+                body.measure(childWSpec, bodyHSpec);
+                bodyH = body.getMeasuredHeight();
+            }
+
+            int totalH = Math.min(availH, padH + bodyH + footerH);
+            setMeasuredDimension(cardW, totalH);
+        }
+
+        @Override
+        protected void onLayout(boolean changed, int l, int t, int r, int b) {
+            int left = getPaddingLeft();
+            int right = Math.max(left, (r - l) - getPaddingRight());
+            int y = getPaddingTop();
+            for (int i = 0; i < getChildCount(); i++) {
+                View child = getChildAt(i);
+                int h = child.getMeasuredHeight();
+                child.layout(left, y, right, y + h);
+                y += h;
+            }
+        }
     }
 }
