@@ -43,7 +43,7 @@ public final class BurmeseKeyboardService extends InputMethodService
     private boolean symbols;
     private boolean shift;
     private boolean emojiMode;
-    private int emojiCategory = -1;
+    private int emojiCategory = 0;
     private boolean emojiSearchMode;
     private final StringBuilder emojiSearchQuery = new StringBuilder();
     private boolean password;

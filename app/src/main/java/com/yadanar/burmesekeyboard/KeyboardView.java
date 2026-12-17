@@ -99,6 +99,7 @@ final class KeyboardView extends LinearLayout {
     private final Vibrator vibrator;
     private final LinearLayout keyRows;
     private final TextView emojiToggle;
+    private final TextView emojiSearchTrigger;
     private final TextView modeToggle;
     private final TextView status;
     private final HorizontalScrollView suggestionScroll;
@@ -158,6 +159,15 @@ final class KeyboardView extends LinearLayout {
         LinearLayout.LayoutParams emojiParams = new LayoutParams(dp(30), dp(26));
         emojiParams.setMargins(0, 0, dp(4), 0);
         toolbar.addView(emojiToggle, emojiParams);
+
+        emojiSearchTrigger = Ui.label(context, "🔍", 14, Ui.INK, false);
+        emojiSearchTrigger.setContentDescription(context.getString(R.string.emoji_search));
+        Ui.action(emojiSearchTrigger, Ui.CONTROL, 7, 0, actions::startEmojiSearch);
+        attachTouchFeedback(emojiSearchTrigger, AudioManager.FX_KEYPRESS_STANDARD);
+        emojiSearchTrigger.setVisibility(GONE);
+        LinearLayout.LayoutParams searchTriggerParams = new LayoutParams(dp(30), dp(26));
+        searchTriggerParams.setMargins(0, 0, dp(4), 0);
+        toolbar.addView(emojiSearchTrigger, searchTriggerParams);
 
         modeToggle = Ui.label(context, "UNI", 10, Ui.INK, true);
         modeToggle.setContentDescription(context.getString(R.string.burmese_mode_switch));
@@ -260,6 +270,7 @@ final class KeyboardView extends LinearLayout {
         activeTouchKey = null;
         emojiToggle.setBackground(Ui.shape(getContext(), Ui.CONTROL, 7, 0));
         emojiToggle.setTextColor(Ui.INK);
+        emojiSearchTrigger.setVisibility(GONE);
         boolean isZawcode = burmeseMode == BurmeseComposer.Mode.ZAWCODE;
         modeToggle.setVisibility(language == Layout.BURMESE ? VISIBLE : GONE);
         modeToggle.setText(isZawcode ? "ZAW" : "UNI");
@@ -387,56 +398,87 @@ final class KeyboardView extends LinearLayout {
         }
     }
 
+    private static final EmojiTabIconView.Kind[] CATEGORY_ICONS = {
+        EmojiTabIconView.Kind.SMILEYS,
+        EmojiTabIconView.Kind.PEOPLE,
+        EmojiTabIconView.Kind.NATURE,
+        EmojiTabIconView.Kind.FOOD,
+        EmojiTabIconView.Kind.TRAVEL,
+        EmojiTabIconView.Kind.ACTIVITIES,
+        EmojiTabIconView.Kind.OBJECTS,
+        EmojiTabIconView.Kind.SYMBOLS,
+        EmojiTabIconView.Kind.FLAGS
+    };
+
     void renderEmoji(EmojiCatalog catalog, int selectedCat, Layout language) {
         dismissAltPopup();
         activeTouchKey = null;
         emojiToggle.setBackground(Ui.shape(getContext(), Ui.ACTIVE, 7, 0));
         emojiToggle.setTextColor(Ui.DARK);
+        emojiSearchTrigger.setVisibility(VISIBLE);
         modeToggle.setVisibility(GONE);
         keyRows.removeAllViews();
 
+        boolean landscape = getResources().getConfiguration().orientation
+            == Configuration.ORIENTATION_LANDSCAPE;
         int totalHeightPx = dp(rowHeight * 4 + bottomRowHeight);
-        int headerH = dp(32);
-        int footerH = dp(bottomRowHeight);
-        int gridH = Math.max(dp(64), totalHeightPx - headerH - footerH);
+        int headerH = dp(landscape ? 34 : 40);
+        int dividerH = dp(1);
+        int gridH = Math.max(dp(80), totalHeightPx - headerH - dividerH);
 
-        LinearLayout tabRow = new LinearLayout(getContext());
-        tabRow.setGravity(Gravity.CENTER_VERTICAL);
-        keyRows.addView(tabRow, new LayoutParams(LayoutParams.MATCH_PARENT, headerH));
+        LinearLayout header = new LinearLayout(getContext());
+        header.setOrientation(HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setBackgroundColor(Ui.SURFACE);
+        keyRows.addView(header, new LayoutParams(LayoutParams.MATCH_PARENT, headerH));
 
-        TextView searchBtn = Ui.label(getContext(), "🔍", 14, Ui.INK, false);
-        searchBtn.setContentDescription(getContext().getString(R.string.emoji_search));
-        Ui.action(searchBtn, Ui.CONTROL, 6, 0, actions::startEmojiSearch);
-        attachTouchFeedback(searchBtn, AudioManager.FX_KEYPRESS_STANDARD);
-        LayoutParams sbParams = new LayoutParams(dp(34), dp(26));
-        sbParams.setMargins(dp(2), 0, dp(4), 0);
-        tabRow.addView(searchBtn, sbParams);
+        String backLabel = language == Layout.BURMESE ? "ကခ" : "ABC";
+        TextView backBtn = Ui.label(getContext(), backLabel, 13, Ui.INK, true);
+        backBtn.setGravity(Gravity.CENTER);
+        backBtn.setContentDescription(backLabel);
+        backBtn.setBackground(new RippleDrawable(
+            ColorStateList.valueOf(0x2AFFFFFF), null, null));
+        backBtn.setOnClickListener(v -> actions.toggleEmoji());
+        attachTouchFeedback(backBtn, AudioManager.FX_KEYPRESS_STANDARD);
+        header.addView(backBtn, new LayoutParams(dp(44), LayoutParams.MATCH_PARENT));
 
-        HorizontalScrollView catScroll = new HorizontalScrollView(getContext());
-        catScroll.setHorizontalScrollBarEnabled(false);
-        LinearLayout catStrip = new LinearLayout(getContext());
-        catStrip.setOrientation(HORIZONTAL);
-        catStrip.setGravity(Gravity.CENTER_VERTICAL);
-        catScroll.addView(catStrip, new FrameLayout.LayoutParams(
-            LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT));
-        tabRow.addView(catScroll, new LayoutParams(0, LayoutParams.MATCH_PARENT, 1));
+        header.addView(verticalDivider(dp(22)));
 
-        addCatTab(catStrip, "🕒", -1, selectedCat == -1);
+        LinearLayout tabStrip = new LinearLayout(getContext());
+        tabStrip.setOrientation(HORIZONTAL);
+        tabStrip.setGravity(Gravity.CENTER_VERTICAL);
+        header.addView(tabStrip, new LayoutParams(0, LayoutParams.MATCH_PARENT, 1f));
+
+        addEmojiTab(tabStrip, EmojiTabIconView.Kind.RECENTS, "Recents", -1, selectedCat == -1);
         List<EmojiCatalog.Category> cats = catalog != null ? catalog.categories() : Collections.emptyList();
-        for (int i = 0; i < cats.size(); i++) {
-            addCatTab(catStrip, cats.get(i).icon, i, selectedCat == i);
+        for (int i = 0; i < cats.size() && i < CATEGORY_ICONS.length; i++) {
+            addEmojiTab(tabStrip, CATEGORY_ICONS[i], cats.get(i).title, i, selectedCat == i);
         }
+
+        header.addView(verticalDivider(dp(22)));
+
+        TextView delBtn = Ui.label(getContext(), "⌫", 18, Ui.INK, false);
+        delBtn.setGravity(Gravity.CENTER);
+        delBtn.setContentDescription(getContext().getString(R.string.delete));
+        delBtn.setBackground(new RippleDrawable(
+            ColorStateList.valueOf(0x2AFFFFFF), null, null));
+        attachBackspaceBehavior(delBtn);
+        header.addView(delBtn, new LayoutParams(dp(44), LayoutParams.MATCH_PARENT));
+
+        View bottomRule = new View(getContext());
+        bottomRule.setBackgroundColor(Ui.EDGE);
+        keyRows.addView(bottomRule, new LayoutParams(LayoutParams.MATCH_PARENT, dividerH));
 
         ScrollView scroll = new ScrollView(getContext());
         scroll.setVerticalScrollBarEnabled(true);
+        scroll.setBackgroundColor(Ui.PAPER);
         LinearLayout grid = new LinearLayout(getContext());
         grid.setOrientation(VERTICAL);
-        grid.setPadding(dp(2), dp(2), dp(2), dp(2));
+        grid.setPadding(dp(2), dp(4), dp(2), dp(4));
         scroll.addView(grid, new FrameLayout.LayoutParams(
             LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
         keyRows.addView(scroll, new LayoutParams(LayoutParams.MATCH_PARENT, gridH));
 
-        String catTitle = "Recents";
         List<String> glyphs;
         if (catalog == null) {
             glyphs = Collections.emptyList();
@@ -444,7 +486,6 @@ final class KeyboardView extends LinearLayout {
             glyphs = catalog.recents();
         } else {
             EmojiCatalog.Category cat = cats.get(selectedCat);
-            catTitle = cat.title;
             glyphs = new java.util.ArrayList<>(cat.items.size());
             for (EmojiCatalog.Item item : cat.items) {
                 glyphs.add(item.glyph);
@@ -452,20 +493,34 @@ final class KeyboardView extends LinearLayout {
         }
 
         final int cols = 7;
+        final int cellHeight = dp(landscape ? 38 : 46);
+        final int cellTextSp = landscape ? 21 : 25;
         for (int i = 0; i < glyphs.size(); i += cols) {
             LinearLayout gRow = new LinearLayout(getContext());
             gRow.setOrientation(HORIZONTAL);
             gRow.setGravity(Gravity.CENTER_VERTICAL);
-            grid.addView(gRow, new LayoutParams(LayoutParams.MATCH_PARENT, dp(38)));
+            grid.addView(gRow, new LayoutParams(LayoutParams.MATCH_PARENT, cellHeight));
             for (int c = 0; c < cols; c++) {
                 int idx = i + c;
                 if (idx < glyphs.size()) {
                     String glyph = glyphs.get(idx);
-                    TextView cell = Ui.label(getContext(), glyph, 22, Ui.INK, false);
+                    TextView cell = Ui.label(getContext(), glyph, cellTextSp, Ui.INK, false);
+                    cell.setGravity(Gravity.CENTER);
                     cell.setBackground(new RippleDrawable(
                         ColorStateList.valueOf(0x2AFFFFFF),
-                        Ui.shape(getContext(), Ui.PAPER, 6, 0), null));
-                    cell.setOnClickListener(v -> actions.pickEmoji(glyph));
+                        Ui.shape(getContext(), Ui.PAPER, 8, 0), null));
+                    cell.setOnClickListener(v -> {
+                        dismissAltPopup();
+                        actions.pickEmoji(glyph);
+                    });
+                    String[] tones = catalog != null ? catalog.skinToneVariants(glyph) : null;
+                    if (tones != null && tones.length >= 2) {
+                        cell.setOnLongClickListener(v -> {
+                            playKeyFeedback(v, AudioManager.FX_KEYPRESS_STANDARD, true);
+                            showSkinTonePopup(v, tones);
+                            return true;
+                        });
+                    }
                     attachTouchFeedback(cell, AudioManager.FX_KEYPRESS_STANDARD);
                     gRow.addView(cell, new LayoutParams(0, LayoutParams.MATCH_PARENT, 1f));
                 } else {
@@ -473,27 +528,67 @@ final class KeyboardView extends LinearLayout {
                 }
             }
         }
-
-        LinearLayout bottom = row(bottomRowHeight);
-        String backLabel = language == Layout.BURMESE ? "ကခ" : "ABC";
-        controlKey(bottom, backLabel, null, Ui.CONTROL, Ui.INK, 1.3f, AudioManager.FX_KEYPRESS_STANDARD,
-            actions::toggleEmoji);
-        TextView titleView = Ui.label(getContext(), catTitle, 11, Ui.MUTED, false);
-        titleView.setGravity(Gravity.CENTER);
-        bottom.addView(titleView, new LayoutParams(0, LayoutParams.MATCH_PARENT, 3.2f));
-        backspaceKey(bottom, 1.3f);
     }
 
-    private void addCatTab(LinearLayout strip, String icon, int index, boolean selected) {
-        TextView tab = Ui.label(getContext(), icon, 15, selected ? Ui.DARK : Ui.INK, false);
-        tab.setBackground(new RippleDrawable(
-            ColorStateList.valueOf(0x2AFFFFFF),
-            Ui.shape(getContext(), selected ? Ui.ACTIVE : Ui.PAPER, 6, 0), null));
+    private View verticalDivider(int heightPx) {
+        View divider = new View(getContext());
+        divider.setBackgroundColor(Ui.EDGE);
+        divider.setLayoutParams(new LayoutParams(dp(1), heightPx));
+        return divider;
+    }
+
+    private void addEmojiTab(LinearLayout strip, EmojiTabIconView.Kind kind,
+                             String description, int index, boolean selected) {
+        EmojiTabIconView tab = new EmojiTabIconView(getContext(), kind, selected);
+        tab.setContentDescription(description);
         tab.setOnClickListener(v -> actions.selectEmojiCategory(index));
         attachTouchFeedback(tab, AudioManager.FX_KEYPRESS_STANDARD);
-        LayoutParams lp = new LayoutParams(dp(34), dp(26));
-        lp.setMargins(dp(1), 0, dp(1), 0);
-        strip.addView(tab, lp);
+        strip.addView(tab, new LayoutParams(0, LayoutParams.MATCH_PARENT, 1f));
+    }
+
+    private void showSkinTonePopup(View anchor, String[] variants) {
+        dismissAltPopup();
+        LinearLayout strip = new LinearLayout(getContext());
+        strip.setOrientation(HORIZONTAL);
+        strip.setGravity(Gravity.CENTER_VERTICAL);
+        strip.setPadding(dp(4), dp(4), dp(4), dp(4));
+        strip.setBackground(Ui.shape(getContext(), Ui.SURFACE, 10, Ui.EDGE));
+        strip.setElevation(dp(8));
+
+        for (String variant : variants) {
+            TextView cell = Ui.label(getContext(), variant, 24, Ui.INK, false);
+            cell.setGravity(Gravity.CENTER);
+            cell.setBackground(new RippleDrawable(
+                ColorStateList.valueOf(0x2AFFFFFF),
+                Ui.shape(getContext(), Ui.CONTROL, 7, 0), null));
+            cell.setOnClickListener(v -> {
+                dismissAltPopup();
+                actions.pickEmoji(variant);
+            });
+            attachTouchFeedback(cell, AudioManager.FX_KEYPRESS_STANDARD);
+            LayoutParams lp = new LayoutParams(dp(40), dp(40));
+            lp.setMargins(dp(2), 0, dp(2), 0);
+            strip.addView(cell, lp);
+        }
+
+        strip.measure(
+            MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED),
+            MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED));
+        int popW = strip.getMeasuredWidth();
+        int popH = strip.getMeasuredHeight();
+
+        PopupWindow popup = new PopupWindow(strip, popW, popH, false);
+        popup.setTouchable(true);
+        popup.setOutsideTouchable(true);
+        popup.setClippingEnabled(true);
+        popup.setElevation(dp(8));
+        int xOff = (anchor.getWidth() - popW) / 2;
+        int yOff = -(anchor.getHeight() + popH + dp(4));
+        try {
+            popup.showAsDropDown(anchor, xOff, yOff);
+            altPopup = popup;
+            altPopupStrip = strip;
+        } catch (RuntimeException ignored) {}
     }
 
     void setSuggestions(List<Suggestion> suggestions) {
@@ -956,6 +1051,10 @@ final class KeyboardView extends LinearLayout {
     private void backspaceKey(LinearLayout row, float weight) {
         TextView key = createControlKeyView(row, "⌫", getContext().getString(R.string.delete),
             Ui.CONTROL, Ui.INK, weight);
+        attachBackspaceBehavior(key);
+    }
+
+    private void attachBackspaceBehavior(TextView key) {
         final int[] repeatTicks = {0};
         final Runnable repeatDelete = new Runnable() {
             @Override

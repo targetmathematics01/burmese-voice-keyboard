@@ -18,18 +18,22 @@ import java.util.Map;
 
 /**
  * Bilingual English + Burmese searchable emoji catalog backed by assets/mboard/Emoji.tsv.
- * Filters duplicate skin-tone variants and persists recently used emojis in SharedPreferences.
+ * Base glyphs stay in the category and search lists. A glyph with one Fitzpatrick modifier
+ * is kept on that base for skin-tone lookup. Glyphs with two or more modifiers are skipped.
+ * Recently used emojis persist in SharedPreferences.
  */
 final class EmojiCatalog {
     static final class Item {
         final String glyph;
         final String name;
         final String keywordsLower;
+        final List<String> skinTones;
 
         Item(String glyph, String name, String keywordsLower) {
             this.glyph = glyph;
             this.name = name;
             this.keywordsLower = keywordsLower;
+            this.skinTones = new ArrayList<>(5);
         }
     }
 
@@ -65,8 +69,13 @@ final class EmojiCatalog {
         "😂", "❤️", "😊", "🙏", "👍", "😭", "😍", "🔥", "🎉", "🥰", "😅", "✨", "👏", "💯"
     };
 
+    private static final int SKIN_TONE_LIGHT = 0x1F3FB;
+    private static final int SKIN_TONE_DARK = 0x1F3FF;
+    private static final int MAX_SKIN_TONES = 5;
+
     private final List<Category> categories;
     private final List<Item> allItems;
+    private final Map<String, String[]> skinToneVariants;
     private final List<String> recents;
     private final SharedPreferences prefs;
 
@@ -79,6 +88,7 @@ final class EmojiCatalog {
             grouped.put(def[0], new ArrayList<>());
         }
         List<Item> flat = new ArrayList<>(2048);
+        Item lastBaseItem = null;
 
         try (InputStream in = context.getAssets().open("mboard/Emoji.tsv");
              BufferedReader reader = new BufferedReader(
@@ -94,7 +104,14 @@ final class EmojiCatalog {
                 }
                 String cat = parts[0];
                 String glyph = parts[1];
-                if (hasSkinToneModifier(glyph)) {
+                int toneCount = skinToneModifierCount(glyph);
+                if (toneCount >= 2) {
+                    continue;
+                }
+                if (toneCount == 1) {
+                    if (lastBaseItem != null) {
+                        attachSkinTone(lastBaseItem, glyph);
+                    }
                     continue;
                 }
                 String name = parts[2];
@@ -105,6 +122,7 @@ final class EmojiCatalog {
                     bucket.add(item);
                 }
                 flat.add(item);
+                lastBaseItem = item;
             }
         }
 
@@ -114,10 +132,27 @@ final class EmojiCatalog {
         }
         this.categories = Collections.unmodifiableList(built);
         this.allItems = Collections.unmodifiableList(flat);
+        this.skinToneVariants = buildSkinToneVariants(flat);
     }
 
     List<Category> categories() {
         return categories;
+    }
+
+    /**
+     * Fitzpatrick variants for {@code glyph}, or null when it has none.
+     * The array is {@code [base, light, medium-light, medium, medium-dark, dark]}.
+     * Base and each single-tone variant share the same array.
+     */
+    String[] skinToneVariants(String glyph) {
+        if (glyph == null) {
+            return null;
+        }
+        String[] variants = skinToneVariants.get(glyph);
+        if (variants == null || variants.length < 2) {
+            return null;
+        }
+        return variants;
     }
 
     synchronized List<String> recents() {
@@ -172,15 +207,76 @@ final class EmojiCatalog {
         return exactWord;
     }
 
-    private static boolean hasSkinToneModifier(String glyph) {
+    private static int skinToneModifierCount(String glyph) {
+        int count = 0;
         for (int i = 0; i < glyph.length(); ) {
             int cp = glyph.codePointAt(i);
-            if (cp >= 0x1F3FB && cp <= 0x1F3FF) {
-                return true;
+            if (cp >= SKIN_TONE_LIGHT && cp <= SKIN_TONE_DARK) {
+                count++;
             }
             i += Character.charCount(cp);
         }
-        return false;
+        return count;
+    }
+
+    /** Slot 1..5 for a glyph that has exactly one Fitzpatrick modifier, otherwise -1. */
+    private static int skinToneSlot(String glyph) {
+        int slot = -1;
+        int count = 0;
+        for (int i = 0; i < glyph.length(); ) {
+            int cp = glyph.codePointAt(i);
+            if (cp >= SKIN_TONE_LIGHT && cp <= SKIN_TONE_DARK) {
+                count++;
+                if (count > 1) {
+                    return -1;
+                }
+                slot = cp - SKIN_TONE_LIGHT + 1;
+            }
+            i += Character.charCount(cp);
+        }
+        return count == 1 ? slot : -1;
+    }
+
+    private static void attachSkinTone(Item base, String glyph) {
+        List<String> tones = base.skinTones;
+        if (tones.size() >= MAX_SKIN_TONES || tones.contains(glyph)) {
+            return;
+        }
+        tones.add(glyph);
+    }
+
+    private static Map<String, String[]> buildSkinToneVariants(List<Item> items) {
+        Map<String, String[]> map = new LinkedHashMap<>();
+        for (Item item : items) {
+            if (item.skinTones.isEmpty()) {
+                continue;
+            }
+            String[] ordered = new String[6];
+            ordered[0] = item.glyph;
+            int filled = 1;
+            for (String variant : item.skinTones) {
+                int slot = skinToneSlot(variant);
+                if (slot >= 1 && slot <= MAX_SKIN_TONES && ordered[slot] == null) {
+                    ordered[slot] = variant;
+                    filled++;
+                }
+            }
+            if (filled < 2) {
+                continue;
+            }
+            String[] variants = new String[filled];
+            int idx = 0;
+            for (String v : ordered) {
+                if (v != null) {
+                    variants[idx++] = v;
+                }
+            }
+            map.put(item.glyph, variants);
+            for (String variant : item.skinTones) {
+                map.put(variant, variants);
+            }
+        }
+        return Collections.unmodifiableMap(map);
     }
 
     private static List<String> loadRecents(SharedPreferences prefs) {
